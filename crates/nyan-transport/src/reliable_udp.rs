@@ -31,10 +31,10 @@ pub const UDP_MAGIC: u16 = 0x4E55; // "NU"
 pub const UDP_HEADER_SIZE: usize = 18;
 pub const UDP_MAX_CHUNK_SIZE: usize = 1160;
 pub const UDP_SOCKET_BUF_SIZE: usize = 512 * 1024;
-const PUNCH_PREFIX: &[u8] = b"NYAN-PUNCH:";
+pub(crate) const PUNCH_PREFIX: &[u8] = b"NYAN-PUNCH:";
 
-const PKT_PUNCH: u8 = 1;
-const PKT_PUNCH_ACK: u8 = 2;
+pub(crate) const PKT_PUNCH: u8 = 1;
+pub(crate) const PKT_PUNCH_ACK: u8 = 2;
 const PKT_DATA: u8 = 3;
 const PKT_ACK: u8 = 4;
 const PKT_KEEPALIVE: u8 = 5;
@@ -86,7 +86,7 @@ pub fn sort_endpoints_ipv6_first(endpoints: &mut [SocketAddr]) {
     });
 }
 
-fn bind_dual_stack_udp(prefer_v6: bool) -> io::Result<(UdpSocket, bool)> {
+pub(crate) fn bind_dual_stack_udp(prefer_v6: bool) -> io::Result<(UdpSocket, bool)> {
     if prefer_v6 {
         if let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
             let _ = sock.set_only_v6(false);
@@ -110,7 +110,7 @@ fn bind_dual_stack_udp(prefer_v6: bool) -> io::Result<(UdpSocket, bool)> {
     Ok((UdpSocket::from_std(std_sock)?, false))
 }
 
-fn adapt_target_addr(socket_is_v6: bool, addr: SocketAddr) -> Option<SocketAddr> {
+pub(crate) fn adapt_target_addr(socket_is_v6: bool, addr: SocketAddr) -> Option<SocketAddr> {
     match (socket_is_v6, addr) {
         (true, SocketAddr::V6(v6)) => Some(SocketAddr::V6(v6)),
         (true, SocketAddr::V4(v4)) => Some(SocketAddr::V6(SocketAddrV6::new(
@@ -147,7 +147,7 @@ fn encode_packet_with_flags(
     buf
 }
 
-fn encode_packet(
+pub(crate) fn encode_packet(
     pkt_type: u8,
     seq: u32,
     ack: u32,
@@ -158,16 +158,16 @@ fn encode_packet(
 }
 
 #[derive(Debug)]
-struct ParsedPacket<'a> {
-    pkt_type: u8,
-    flags: u8,
-    seq: u32,
-    ack: u32,
-    sack_mask: u32,
-    payload: &'a [u8],
+pub(crate) struct ParsedPacket<'a> {
+    pub(crate) pkt_type: u8,
+    pub(crate) flags: u8,
+    pub(crate) seq: u32,
+    pub(crate) ack: u32,
+    pub(crate) sack_mask: u32,
+    pub(crate) payload: &'a [u8],
 }
 
-fn decode_packet(raw: &[u8]) -> Option<ParsedPacket<'_>> {
+pub(crate) fn decode_packet(raw: &[u8]) -> Option<ParsedPacket<'_>> {
     if raw.len() < UDP_HEADER_SIZE {
         return None;
     }
@@ -405,6 +405,14 @@ impl PreparedUdpSocket {
         &self.socket
     }
 
+    pub fn is_v6(&self) -> bool {
+        self.is_v6
+    }
+
+    pub(crate) fn into_parts(self) -> (UdpSocket, bool, SocketAddr) {
+        (self.socket, self.is_v6, self.local_addr)
+    }
+
     /// Executes bidirectional UDP hole-punching against candidate endpoints and upgrades into
     /// a running `ReliableUdpChannel`.
     pub async fn punch_and_connect(
@@ -463,7 +471,7 @@ impl PreparedUdpSocket {
                     }
                 }
                 res = self.socket.recv_from(&mut recv_buf) => {
-                    let (n, from) = res?;
+                    let Ok((n, from)) = res else { continue };
                     if let Some(pkt) = decode_packet(&recv_buf[..n]) {
                         let matches_token = pkt.payload == punch_payload.as_slice()
                             || pkt.payload == legacy_punch_payload.as_slice();
@@ -499,7 +507,7 @@ impl PreparedUdpSocket {
 }
 
 impl ReliableUdpChannel {
-    fn spawn_established(
+    pub(crate) fn spawn_established(
         socket: UdpSocket,
         local_addr: SocketAddr,
         peer_addr: SocketAddr,

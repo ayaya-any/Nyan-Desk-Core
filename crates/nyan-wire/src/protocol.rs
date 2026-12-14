@@ -34,6 +34,8 @@ pub enum MsgType {
     NetworkFeedback = 0x0107,
     /// Optional backward-compatible codec & transport capability negotiation (12 bytes).
     CodecCapabilities = 0x0108,
+    /// Optional seamless Relay -> P2P hot-upgrade boundary notification.
+    PathUpgrade = 0x0109,
 
     // Media Streams
     VideoFrame = 0x0200,
@@ -78,6 +80,7 @@ impl MsgType {
             0x0106 => Some(Self::Disconnect),
             0x0107 => Some(Self::NetworkFeedback),
             0x0108 => Some(Self::CodecCapabilities),
+            0x0109 => Some(Self::PathUpgrade),
             0x0200 => Some(Self::VideoFrame),
             0x0201 => Some(Self::AudioFrame),
             0x0202 => Some(Self::StillFrame),
@@ -112,6 +115,7 @@ impl MsgType {
             | Self::Disconnect
             | Self::NetworkFeedback
             | Self::CodecCapabilities
+            | Self::PathUpgrade
             | Self::MouseEvent
             | Self::KeyEvent
             | Self::SpecialAction => PacketPriority::Critical,

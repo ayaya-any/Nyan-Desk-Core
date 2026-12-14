@@ -26,6 +26,8 @@ pub const AES_GCM_TAG_SIZE: usize = 16;
 pub const AES_GCM_NONCE_SIZE: usize = 12;
 
 const SESSION_KEYS_INFO: &[u8] = b"NyanDesk-v1-SessionKeys";
+const PATH_UPGRADE_KEYS_INFO: &[u8] = b"NyanDesk-v2-PathUpgradeKeys";
+const PATH_UPGRADE_MAC_PREFIX: &[u8] = b"NyanDesk-v2-PathUpgradeMac:";
 const TEMP_PW_PREFIX: &[u8] = b"NyanDesk-TempPw-v2:";
 const SAME_ACCOUNT_PREFIX: &[u8] = b"NyanDesk-SameAccount-v2:";
 const IDENTITY_CHALLENGE_PREFIX: &[u8] = b"NyanDesk-Identity-v2:";
@@ -359,6 +361,50 @@ pub fn compute_auth_proof(
     data.extend_from_slice(password_digest);
     data.extend_from_slice(server_nonce);
     data.extend_from_slice(client_nonce);
+    hmac_sha256(auth_key, &data)
+}
+
+/// Derives cryptographically fresh AES-256-GCM keys & salts for a hot-upgraded P2P transport epoch
+/// from the existing authenticated session's `auth_key`, preventing any AES-GCM nonce reuse across
+/// Relay -> P2P hot swaps without requiring re-authentication.
+pub fn derive_path_upgrade_keys(
+    auth_key: &[u8; 32],
+    epoch: u32,
+    session_token: &str,
+) -> CryptoResult<SessionKeys> {
+    let mut salt = Vec::with_capacity(4 + session_token.len());
+    salt.extend_from_slice(&epoch.to_be_bytes());
+    salt.extend_from_slice(session_token.as_bytes());
+    let material = hkdf_sha256(auth_key, &salt, PATH_UPGRADE_KEYS_INFO, 104)?;
+
+    let mut keys = SessionKeys {
+        c2s_key: [0u8; 32],
+        c2s_salt: [0u8; 4],
+        s2c_key: [0u8; 32],
+        s2c_salt: [0u8; 4],
+        auth_key: [0u8; 32],
+    };
+    keys.c2s_key.copy_from_slice(&material[0..32]);
+    keys.c2s_salt.copy_from_slice(&material[32..36]);
+    keys.s2c_key.copy_from_slice(&material[36..68]);
+    keys.s2c_salt.copy_from_slice(&material[68..72]);
+    keys.auth_key.copy_from_slice(&material[72..104]);
+    Ok(keys)
+}
+
+/// Computes a 32-byte mutual authentication proof exchanged over a freshly punched P2P channel
+/// before hot-swapping out the active Relay transport (`role_tag`: `0 = Host`, `1 = Client`).
+pub fn compute_path_upgrade_proof(
+    auth_key: &[u8; 32],
+    epoch: u32,
+    role_tag: u8,
+    session_token: &str,
+) -> [u8; 32] {
+    let mut data = Vec::with_capacity(PATH_UPGRADE_MAC_PREFIX.len() + 5 + session_token.len());
+    data.extend_from_slice(PATH_UPGRADE_MAC_PREFIX);
+    data.extend_from_slice(&epoch.to_be_bytes());
+    data.push(role_tag);
+    data.extend_from_slice(session_token.as_bytes());
     hmac_sha256(auth_key, &data)
 }
 

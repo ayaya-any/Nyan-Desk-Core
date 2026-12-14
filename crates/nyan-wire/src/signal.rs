@@ -22,6 +22,44 @@ pub const RELAY_RESPONSE_ERR_EXPIRED: [u8; 4] = [b'E', b'R', 2, 0];
 pub const RELAY_RESPONSE_ERR_FULL: [u8; 4] = [b'E', b'R', 3, 0];
 pub const RELAY_RESPONSE_ERR_DUPLICATE: [u8; 4] = [b'E', b'R', 4, 0];
 
+/// Binary magic header for authenticated Relay -> P2P hot-upgrade handshake ("NYUP").
+pub const PATH_UPGRADE_MAGIC: [u8; 4] = *b"NYUP";
+/// Fixed 41-byte path upgrade proof packet: `[4B "NYUP"][4B epoch_u32_BE][1B role: 0=Host,1=Client][32B HMAC-SHA256]`
+pub const PATH_UPGRADE_HANDSHAKE_LEN: usize = 41;
+
+/// High-level NAT hole-punching strategy selected by `Nyan-Desk-Service` based on both peers' NAT profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PunchStrategy {
+    /// Both peers are Cone/Open/UPnP-mapped: direct synchronized UDP punch.
+    #[default]
+    Direct,
+    /// Both peers have global IPv6: race IPv6 SPI-firewall punch alongside IPv4.
+    Ipv6First,
+    /// One or both peers have sequential/linear Symmetric NAT: expand predicted `base + k * delta` port window.
+    PortPredict,
+    /// One peer is Cone/Linear and the other is Random Symmetric (Hard NAT): Birthday Paradox multi-socket spray.
+    BirthdaySpray,
+    /// Fallback/parallel TCP Simultaneous Open punch for UDP-blocked or heavily UDP-throttled networks.
+    TcpSimultaneous,
+}
+
+impl PunchStrategy {
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Direct => "直连打洞",
+            Self::Ipv6First => "IPv6 优先双栈穿透",
+            Self::PortPredict => "线性端口预测穿透",
+            Self::BirthdaySpray => "生日悖论多口穿透",
+            Self::TcpSimultaneous => "TCP 同时打开穿透",
+        }
+    }
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountRole {
@@ -162,6 +200,43 @@ pub enum ClientSignal {
     FallbackToRelay {
         session_token: String,
     },
+    /// Additive NAT capability & multi-probe profile advertisement (backward-compatible with legacy servers).
+    NatCapabilities {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nat_port_delta: Option<i16>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        nat_port_random: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upnp_mapped_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_udp_v6_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_tcp_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        rtt_ms: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        supports_parallel_relay: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        supports_birthday_spray: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        supports_tcp_punch: bool,
+    },
+    /// Trickle fresh STUN / UPnP / dual-stack candidates probed right before hole-punching.
+    FreshCandidates {
+        session_token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_udp_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_udp_v6_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_tcp_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nat_port_delta: Option<i16>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        nat_port_random: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        local_udp_addrs: Vec<String>,
+    },
 }
 
 /// Messages sent from Nyan-Desk-Service -> Nyan-Desk Client (Signaling TCP/TLS).
@@ -239,6 +314,67 @@ pub enum ServerSignal {
         same_account: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account_auth_token: Option<String>,
+    },
+    /// Extended STUN & TCP reflexive info sent to upgraded clients for 3-probe port-stride detection.
+    StunEndpoints {
+        stun_tertiary_port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stun_alt_ip: Option<String>,
+        #[serde(default)]
+        observed_tcp_port: u16,
+    },
+    /// Smart multi-strategy NAT punch plan (sent when both peers advertise `NatCapabilities`).
+    /// Supports Instant Relay + Background P2P Hot-Upgrade (`parallel_relay_ready = true`),
+    /// RTT-synchronized launch (`punch_delay_ms`), Port Prediction, Birthday Spray, IPv6, and TCP Simultaneous Open.
+    NatPunchPlan {
+        session_token: String,
+        role: String,
+        peer_device_id: String,
+        peer_name: String,
+        #[serde(default)]
+        strategy: PunchStrategy,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        punch_delay_ms: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        parallel_relay_ready: bool,
+        relay_port: u16,
+        punch_timeout_ms: u32,
+        #[serde(default)]
+        peer_nat_type: NatType,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_nat_port_delta: Option<i16>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        peer_nat_port_random: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_public_udp_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_public_udp_v6_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_public_tcp_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        peer_local_udp_addrs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        peer_local_tcp_addrs: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        same_account: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_auth_token: Option<String>,
+    },
+    /// Forwarded fresh trickle candidates from the paired peer mid-punch.
+    PeerFreshCandidates {
+        session_token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_udp_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_udp_v6_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_tcp_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nat_port_delta: Option<i16>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        nat_port_random: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        local_udp_addrs: Vec<String>,
     },
 }
 
