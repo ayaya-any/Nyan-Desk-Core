@@ -9,7 +9,7 @@
 //! - Skip capture/encode *before* the encoder when transport backlog overflows, without ever
 //!   forcing an IDR keyframe storm upon recovery.
 //! - Dynamically scale Opus audio bitrate (`48 -> 32 -> 24 -> 16 kbps`) and TCP `SO_SNDBUF`
-//!   (`32..256 KB`) so audio stays glitch-free and kernel send buffers never bloat latency.
+//!   (`32 KB..1 MB`) so audio stays glitch-free and high-BDP relays can saturate 30 Mbps+ without bloat.
 
 use nyan_wire::{
     DynamicQualityMode, NetworkFeedbackMsg, QualityPreset, VideoCodecType,
@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 
 const MIN_VIDEO_BITRATE_BPS: u32 = 150_000;
 const MIN_RTT_WINDOW_MS: i64 = 20_000;
-const SENT_HISTORY_CAP: usize = 128;
+const SENT_HISTORY_CAP: usize = 256;
 
 /// Real-time link health classification derived from queuing delay, packet loss, and send backlog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -150,7 +150,7 @@ impl AdaptiveBitrateController {
         source_height: u32,
         audio_enabled: bool,
     ) -> Self {
-        let clamped_fps = target_fps.clamp(10, 60);
+        let clamped_fps = target_fps.clamp(10, 120);
         let init_bps = Self::preset_init_bitrate(quality, source_width, source_height, clamped_fps);
         Self {
             quality,
@@ -205,7 +205,7 @@ impl AdaptiveBitrateController {
         audio_enabled: bool,
     ) {
         self.quality = quality;
-        self.target_fps = target_fps.clamp(10, 60);
+        self.target_fps = target_fps.clamp(10, 120);
         self.source_width = source_width.max(320);
         self.source_height = source_height.max(240);
         self.audio_enabled = audio_enabled;
@@ -284,7 +284,9 @@ impl AdaptiveBitrateController {
         match fps {
             0..=18 => 0.70,
             19..=35 => 1.0,
-            _ => 1.35,
+            36..=65 => 1.35,
+            66..=95 => 1.60,
+            _ => 1.80,
         }
     }
 
@@ -301,7 +303,7 @@ impl AdaptiveBitrateController {
             QualityPreset::Ultra => 10_000_000.0,
         };
         let scaled = base * Self::resolution_factor(width, height) * Self::fps_factor(fps);
-        (scaled as u32).clamp(MIN_VIDEO_BITRATE_BPS, 24_000_000)
+        (scaled as u32).clamp(MIN_VIDEO_BITRATE_BPS, 30_000_000)
     }
 
     pub fn preset_max_bitrate(&self) -> u32 {
@@ -314,7 +316,7 @@ impl AdaptiveBitrateController {
         let scaled = base
             * Self::resolution_factor(self.source_width, self.source_height)
             * Self::fps_factor(self.target_fps);
-        (scaled as u32).clamp(MIN_VIDEO_BITRATE_BPS, 28_000_000)
+        (scaled as u32).clamp(MIN_VIDEO_BITRATE_BPS, 35_000_000)
     }
 
     pub fn on_frame_encoded(&mut self, frame_id: u64, now_ms: i64, bytes: usize) {
@@ -461,15 +463,16 @@ impl AdaptiveBitrateController {
         let total_media_bps =
             self.target_video_bitrate_bps + if self.audio_enabled { self.target_audio_bitrate_bps } else { 0 };
 
-        // Media backpressure threshold scales with current bitrate (~160 ms of queue budget, clamped 32..192 KB).
+        // Media backpressure threshold scales with current bitrate (~220 ms of queue budget, clamped 32..768 KB)
+        // so 15–30 Mbps high-FPS keyframe bursts never trigger false mild/severe congestion while low-BW stays tight.
         let media_backpressure_bytes =
-            ((total_media_bps as usize / 8) * 160 / 1000).clamp(32 * 1024, 192 * 1024);
+            ((total_media_bps as usize / 8) * 220 / 1000).clamp(32 * 1024, 768 * 1024);
 
         // Effective queuing delay combines RTT inflation and frame-loop delay inflation.
         // Note: high constant base RTT (e.g., 150ms transatlantic fiber) has ~0 queuing delay!
         let effective_queue_ms = self.queuing_delay_ms.max(self.owd_queuing_ms / 2);
 
-        // Compute BDP-expected frames in flight so high-RTT + 60 FPS links don't false-trigger!
+        // Compute BDP-expected frames in flight so high-RTT + 120 FPS links don't false-trigger!
         let base_rtt = self.min_rtt_ms.max(20) as u64;
         let fb_period = self.feedback_interval_ms.max(100) as u64;
         let expected_bdp_frames =
@@ -487,8 +490,20 @@ impl AdaptiveBitrateController {
         let mild_backlog = if latency_first { 0.40 } else { 0.55 };
 
         let backlog_ratio = media_backlog_bytes as f32 / media_backpressure_bytes.max(1) as f32;
-        let in_flight_congested = self.has_feedback && excess_in_flight >= if latency_first { 3 } else { 4 };
-        let in_flight_severe = self.has_feedback && excess_in_flight >= if latency_first { 6 } else { 8 };
+        // Scale excess-frame thresholds with effective FPS (~80–110 ms mild, ~160–220 ms severe)
+        // so 90–120 FPS links do not false-trigger on tiny 50 ms jitter.
+        let in_flight_mild_thresh = if latency_first {
+            (self.effective_fps as usize * 80 / 1000).max(3)
+        } else {
+            (self.effective_fps as usize * 110 / 1000).max(4)
+        };
+        let in_flight_severe_thresh = if latency_first {
+            (self.effective_fps as usize * 160 / 1000).max(6)
+        } else {
+            (self.effective_fps as usize * 220 / 1000).max(8)
+        };
+        let in_flight_congested = self.has_feedback && excess_in_flight >= in_flight_mild_thresh;
+        let in_flight_severe = self.has_feedback && excess_in_flight >= in_flight_severe_thresh;
 
         let severe_congestion = effective_queue_ms >= severe_q_ms
             || backlog_ratio >= severe_backlog
@@ -718,7 +733,7 @@ impl AdaptiveBitrateController {
             }
         }
 
-        // 3. FPS preservation: trade quality/resolution first, keep target_fps unless truly starved!
+        // 3. FPS preservation: trade quality/resolution first, keep target_fps (up to 120 FPS) unless truly starved!
         let since_fps = now_ms - self.last_fps_change_ms;
         let desired_fps = if self.decoder_slow {
             self.target_fps.min(24)
@@ -730,6 +745,10 @@ impl AdaptiveBitrateController {
                 self.target_fps.min(24)
             } else if self.target_video_bitrate_bps < 320_000 && self.target_fps > 30 {
                 30
+            } else if self.target_video_bitrate_bps < 700_000 && self.target_fps > 60 {
+                60
+            } else if self.target_video_bitrate_bps < 1_500_000 && self.target_fps > 90 {
+                90
             } else {
                 self.target_fps
             }
@@ -741,6 +760,10 @@ impl AdaptiveBitrateController {
             self.target_fps.min(30)
         } else if self.target_video_bitrate_bps < 750_000 && self.target_fps > 45 {
             45
+        } else if self.target_video_bitrate_bps < 1_400_000 && self.target_fps > 60 {
+            60
+        } else if self.target_video_bitrate_bps < 2_500_000 && self.target_fps > 90 {
+            90
         } else {
             self.target_fps
         };
@@ -770,7 +793,7 @@ impl AdaptiveBitrateController {
         // 5. Pre-encode skip when queue or BDP-excess in-flight budget is full.
         // IMPORTANT: Skipping *before* encoding preserves H.264/HEVC/AV1 DPB — NEVER force IDR on recovery!
         let overloaded = media_backlog_bytes > media_backpressure_bytes
-            || (self.has_feedback && excess_in_flight > 6);
+            || (self.has_feedback && excess_in_flight > in_flight_severe_thresh);
         let should_skip_encode = if overloaded && self.consecutive_skips < 3 {
             self.consecutive_skips += 1;
             true
@@ -781,10 +804,10 @@ impl AdaptiveBitrateController {
             false
         };
 
-        // 6. Dynamic TCP SO_SNDBUF sizing (~2x BDP, clamped 32..256 KB) to avoid kernel bloat.
+        // 6. Dynamic TCP SO_SNDBUF sizing (~2x BDP, clamped 32 KB..1 MB) so 30 Mbps cross-region relays saturate cleanly.
         let rtt_for_bdp = self.min_rtt_ms.max(25) as usize;
         let bdp_bytes = (total_media_bps as usize / 8) * rtt_for_bdp / 1000;
-        let recommended_tcp_sndbuf_bytes = (bdp_bytes * 2).clamp(32 * 1024, 256 * 1024);
+        let recommended_tcp_sndbuf_bytes = (bdp_bytes * 2).clamp(32 * 1024, 1024 * 1024);
 
         let (scaled_width, scaled_height) =
             Self::compute_even_dimensions(self.source_width, self.source_height, self.render_scale);
@@ -1047,5 +1070,53 @@ mod tests {
         assert!(d.render_scale >= 0.75, "DRS should recover when network cleans up, got {}", d.render_scale);
         assert!(d.quality_level >= 70, "quality_level should recover when network cleans up, got {}", d.quality_level);
         assert!(d.allow_still_frame);
+    }
+
+    #[test]
+    fn relay_30mbps_120fps_sustains_full_fps_and_high_bitrate_without_false_backpressure() {
+        let mut abr = AdaptiveBitrateController::new(QualityPreset::Ultra, 120, 1920, 1080, true);
+        let mut now = 1_000i64;
+        abr.on_ping_rtt(80, now);
+
+        let mut d = abr.evaluate(now, 0);
+        for i in 1..=600u64 {
+            now += 8;
+            // ~28 Mbps steady stream across 80 ms RTT relay, with occasional 260 KB keyframe bursts
+            let frame_bytes = if i % 120 == 1 { 260_000 } else { 28_000 };
+            abr.on_frame_encoded(i, now, frame_bytes);
+            if i % 24 == 0 {
+                let fb = NetworkFeedbackMsg {
+                    last_received_frame_id: i.saturating_sub(12),
+                    last_frame_timestamp_ms: now - 82,
+                    recv_bitrate_bps: 30_000_000,
+                    decoded_fps_x10: 1200,
+                    rtt_ms: 82,
+                    decode_time_ms: 2,
+                    flags: 0,
+                };
+                abr.on_network_feedback(&fb, now);
+            }
+            let burst_backlog = if i % 120 == 1 { 260_000 } else { 40_000 };
+            d = abr.evaluate(now, burst_backlog);
+        }
+
+        assert_eq!(d.effective_fps, 120, "30 Mbps clean relay must preserve full 120 FPS");
+        assert_eq!(d.render_scale, 1.0, "30 Mbps clean relay must preserve 100% resolution");
+        assert!(
+            d.target_video_bitrate_bps >= 25_000_000,
+            "30 Mbps Ultra 120 FPS should ramp above 25 Mbps, got {}",
+            d.target_video_bitrate_bps
+        );
+        assert!(
+            d.media_backpressure_bytes >= 500 * 1024,
+            "media backpressure budget must accommodate 25+ Mbps bursts, got {}",
+            d.media_backpressure_bytes
+        );
+        assert!(
+            d.recommended_tcp_sndbuf_bytes >= 480 * 1024,
+            "80ms RTT 25+ Mbps relay requires >480 KB SO_SNDBUF, got {}",
+            d.recommended_tcp_sndbuf_bytes
+        );
+        assert!(!d.should_skip_encode);
     }
 }

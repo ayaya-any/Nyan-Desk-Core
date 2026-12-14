@@ -496,7 +496,7 @@ impl TileDeltaEncoder {
 impl VideoEncoder for TileDeltaEncoder {
     fn configure(&mut self, width: u32, height: u32, fps: u8, quality: QualityPreset) -> bool {
         let dim_changed = width != self.width || height != self.height;
-        self.fps = fps.clamp(10, 60);
+        self.fps = fps.clamp(10, 120);
         self.quality = quality;
         if dim_changed {
             self.has_prev = false;

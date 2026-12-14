@@ -275,7 +275,7 @@ impl Default for CodecCapabilitiesMsg {
             decode_caps: CODEC_CAP_TILE_DELTA | CODEC_CAP_H264,
             max_width: 3840,
             max_height: 2160,
-            max_fps: 60,
+            max_fps: 120,
             flags: CODEC_CAP_FLAG_AUTO_SELECT
                 | CODEC_CAP_FLAG_ENABLE_HYBRID_STILL
                 | CODEC_CAP_FLAG_ENABLE_UDP_FEC,
@@ -1312,7 +1312,7 @@ mod tests {
             decode_caps: CODEC_CAP_TILE_DELTA | CODEC_CAP_H264 | CODEC_CAP_HEVC | CODEC_CAP_HYBRID_STILL | CODEC_CAP_UDP_MEDIA_DATAGRAM,
             max_width: 3840,
             max_height: 2160,
-            max_fps: 60,
+            max_fps: 120,
             flags: CODEC_CAP_FLAG_AUTO_SELECT | CODEC_CAP_FLAG_ENABLE_HYBRID_STILL | CODEC_CAP_FLAG_ENABLE_UDP_FEC,
             reserved: 0,
         };

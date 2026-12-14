@@ -113,8 +113,10 @@ pub const fn jpeg_quality_for_preset(preset: QualityPreset) -> u8 {
 pub fn h264_bitrate_for_preset(preset: QualityPreset, width: u32, height: u32, fps: u8) -> u32 {
     let pixels = (width.max(1) as f64) * (height.max(1) as f64);
     let ref_scale = (pixels / (1920.0 * 1080.0)).clamp(0.30, 2.8);
-    // Remote desktop inter-frame compression scales sub-linearly with FPS (~sqrt(fps/30))
-    let fps_scale = ((fps.clamp(10, 60) as f64) / 30.0).powf(0.65).clamp(0.55, 1.65);
+    // Remote desktop inter-frame compression scales sub-linearly with FPS up to 120 FPS
+    let fps_scale = ((fps.clamp(10, 120) as f64) / 30.0)
+        .powf(0.60)
+        .clamp(0.55, 2.35);
 
     let base_bps = match preset {
         QualityPreset::Smooth => 1_200_000.0,
@@ -123,7 +125,7 @@ pub fn h264_bitrate_for_preset(preset: QualityPreset, width: u32, height: u32, f
         QualityPreset::Ultra => 12_000_000.0,
     };
 
-    (base_bps * ref_scale * fps_scale).clamp(250_000.0, 25_000_000.0) as u32
+    (base_bps * ref_scale * fps_scale).clamp(250_000.0, 35_000_000.0) as u32
 }
 
 /// Codec-aware target bitrate ceiling (HEVC saves ~30%, AV1 saves ~42% over H.264 for equal perceptual quality).

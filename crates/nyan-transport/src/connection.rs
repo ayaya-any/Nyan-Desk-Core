@@ -345,7 +345,7 @@ impl SecureConnection {
             let sock_ref = SockRef::from(&stream);
             let _ = sock_ref.set_keepalive(true);
             let _ = sock_ref.set_send_buffer_size(64 * 1024);
-            let _ = sock_ref.set_recv_buffer_size(256 * 1024);
+            let _ = sock_ref.set_recv_buffer_size(1024 * 1024);
         }
         let peer_addr = stream.peer_addr()?;
         let (read_half, write_half) = stream.into_split();
@@ -454,7 +454,7 @@ async fn run_tcp_writer_loop(
                     send_seq = 0;
                 }
                 WriterControl::SetTcpSendBufferSize(sz) => {
-                    let clamped = sz.clamp(32 * 1024, 256 * 1024);
+                    let clamped = sz.clamp(32 * 1024, 1024 * 1024);
                     if clamped.abs_diff(last_sndbuf) >= 16 * 1024 {
                         let sock_ref = SockRef::from(write_half.as_ref());
                         if sock_ref.set_send_buffer_size(clamped).is_ok() {
