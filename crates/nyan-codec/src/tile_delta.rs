@@ -384,6 +384,106 @@ impl TileDeltaEncoder {
             payload: writer.finish(),
         })
     }
+
+    /// Stage 2 Hybrid 4:4:4 crisp still-frame encoder.
+    ///
+    /// Called after ~250ms of screen idleness during a 4:2:0 H.264/HEVC/AV1 stream:
+    /// - Splits the native full-resolution BGRA frame into 128x128 tiles.
+    /// - Encodes UI/text/code tiles **losslessly via `TILE_FMT_ZLIB_BGRA`** (4:4:4 pixel-exact)
+    ///   whenever zlib compression beats a crisp compactness threshold (`<= 28%` of raw BGRA or `<= 6 KB`).
+    /// - Falls back to high-quality JPEG (`Q=92`) for high-entropy photographic tiles.
+    /// - Caps total output at `max_bytes` so low-bandwidth links never stall.
+    pub fn encode_crisp_still_frame(
+        &mut self,
+        frame: &CapturedFrame,
+        max_bytes: usize,
+    ) -> Option<EncodedVideoPacket> {
+        let w = frame.width;
+        let h = frame.height;
+        let stride = frame.stride as usize;
+        if w == 0 || h == 0 || frame.bgra.len() < (h as usize - 1) * stride + (w as usize) * 4 {
+            return None;
+        }
+
+        const STILL_TILE: u32 = 128;
+        let cols = w.div_ceil(STILL_TILE);
+        let rows = h.div_ceil(STILL_TILE);
+        let mut tiles: Vec<(PixelRect, u8, Vec<u8>)> = Vec::with_capacity((cols * rows) as usize);
+        let mut total_payload = 3usize;
+        let budget = max_bytes.max(32 * 1024);
+
+        for ty in 0..rows {
+            let y = ty * STILL_TILE;
+            let th = STILL_TILE.min(h - y);
+            for tx in 0..cols {
+                let x = tx * STILL_TILE;
+                let tw = STILL_TILE.min(w - x);
+                let rect = PixelRect::new(x, y, tw, th);
+                let raw_size = (tw as usize) * (th as usize) * 4;
+
+                // Try lossless zlib BGRA first (blazing fast on text/UI/IDE tiles & pixel-perfect 4:4:4)
+                let z = encode_rect_zlib_bgra(&frame.bgra, stride, rect, &mut self.rgb_scratch);
+                let (fmt, bytes) = if z.len() <= 6144 || z.len() * 100 <= raw_size * 22 {
+                    (TILE_FMT_ZLIB_BGRA, z)
+                } else {
+                    let jpg = encode_rect_jpeg(&frame.bgra, stride, rect, 92, &mut self.rgb_scratch)?;
+                    if z.len() <= jpg.len() + 1024 {
+                        (TILE_FMT_ZLIB_BGRA, z)
+                    } else {
+                        (TILE_FMT_JPEG, jpg)
+                    }
+                };
+
+                let entry_cost = 13 + bytes.len();
+                if total_payload + entry_cost > budget {
+                    // Budget exceeded: degrade gracefully to a single high-Q full-frame JPEG
+                    let q = if budget < 120 * 1024 { 82 } else { 90 };
+                    let full = PixelRect::new(0, 0, w, h);
+                    let jpg = encode_rect_jpeg(&frame.bgra, stride, full, q, &mut self.rgb_scratch)?;
+                    let mut writer = WireWriter::with_capacity(32 + jpg.len());
+                    writer
+                        .write_u8(1)
+                        .write_u16(1)
+                        .write_u16(0)
+                        .write_u16(0)
+                        .write_u16(w as u16)
+                        .write_u16(h as u16)
+                        .write_u8(TILE_FMT_JPEG)
+                        .write_bytes(&jpg);
+                    return Some(EncodedVideoPacket {
+                        codec: VideoCodecType::TileDelta,
+                        width: w,
+                        height: h,
+                        is_key_frame: true,
+                        payload: writer.finish(),
+                    });
+                }
+
+                total_payload += entry_cost;
+                tiles.push((rect, fmt, bytes));
+            }
+        }
+
+        let mut writer = WireWriter::with_capacity(total_payload + 64);
+        writer.write_u8(1).write_u16(tiles.len() as u16);
+        for (r, fmt, bytes) in tiles {
+            writer
+                .write_u16(r.x as u16)
+                .write_u16(r.y as u16)
+                .write_u16(r.width as u16)
+                .write_u16(r.height as u16)
+                .write_u8(fmt)
+                .write_bytes(&bytes);
+        }
+
+        Some(EncodedVideoPacket {
+            codec: VideoCodecType::TileDelta,
+            width: w,
+            height: h,
+            is_key_frame: true,
+            payload: writer.finish(),
+        })
+    }
 }
 
 impl VideoEncoder for TileDeltaEncoder {

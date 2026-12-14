@@ -124,6 +124,148 @@ pub fn h264_bitrate_for_preset(preset: QualityPreset, width: u32, height: u32, f
     (base_bps * ref_scale * fps_scale).clamp(250_000.0, 25_000_000.0) as u32
 }
 
+/// Codec-aware target bitrate ceiling (HEVC saves ~30%, AV1 saves ~42% over H.264 for equal perceptual quality).
+pub fn codec_bitrate_for_preset(
+    codec: VideoCodecType,
+    preset: QualityPreset,
+    width: u32,
+    height: u32,
+    fps: u8,
+) -> u32 {
+    let base = h264_bitrate_for_preset(preset, width, height, fps) as f64;
+    let factor = match codec {
+        VideoCodecType::Av1 => 0.58,
+        VideoCodecType::Hevc => 0.70,
+        VideoCodecType::H264 | VideoCodecType::TileDelta => 1.0,
+    };
+    (base * factor).clamp(150_000.0, 25_000_000.0) as u32
+}
+
+/// Scans an Annex-B H.264 bitstream for SPS (7) or IDR slice (5).
+pub fn h264_contains_keyframe(annex_b: &[u8]) -> bool {
+    let n = annex_b.len();
+    let mut i = 0;
+    while i + 4 < n {
+        if annex_b[i] == 0 && annex_b[i + 1] == 0 {
+            let nal_pos = if annex_b[i + 2] == 1 {
+                Some(i + 3)
+            } else if annex_b[i + 2] == 0 && annex_b[i + 3] == 1 {
+                Some(i + 4)
+            } else {
+                None
+            };
+            if let Some(pos) = nal_pos {
+                if pos < n {
+                    let nal_type = annex_b[pos] & 0x1F;
+                    if nal_type == 5 || nal_type == 7 {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Scans an Annex-B H.265/HEVC bitstream for VPS (32), SPS (33), IDR_W_RADL (19), IDR_N_LP (20), or CRA (21).
+pub fn hevc_contains_keyframe(annex_b: &[u8]) -> bool {
+    let n = annex_b.len();
+    let mut i = 0;
+    while i + 4 < n {
+        if annex_b[i] == 0 && annex_b[i + 1] == 0 {
+            let nal_pos = if annex_b[i + 2] == 1 {
+                Some(i + 3)
+            } else if annex_b[i + 2] == 0 && annex_b[i + 3] == 1 {
+                Some(i + 4)
+            } else {
+                None
+            };
+            if let Some(pos) = nal_pos {
+                if pos < n {
+                    let nal_type = (annex_b[pos] >> 1) & 0x3F;
+                    if matches!(nal_type, 19 | 20 | 21 | 32 | 33) {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Scans an AV1 OBU temporal unit for a Sequence Header OBU (type 1) or an uncompressed Key Frame header.
+pub fn av1_contains_keyframe(obu: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < obu.len() {
+        let hdr = obu[pos];
+        if (hdr & 0x80) != 0 {
+            // Forbidden bit set: not valid OBU framing
+            break;
+        }
+        let obu_type = (hdr >> 3) & 0x0F;
+        let has_extension = (hdr & 0x04) != 0;
+        let has_size = (hdr & 0x02) != 0;
+        pos += 1;
+        if has_extension {
+            if pos >= obu.len() {
+                break;
+            }
+            pos += 1;
+        }
+
+        let payload_len = if has_size {
+            let mut val: u64 = 0;
+            let mut shift = 0u32;
+            let mut valid = false;
+            while pos < obu.len() && shift < 56 {
+                let b = obu[pos];
+                pos += 1;
+                val |= ((b & 0x7F) as u64) << shift;
+                if (b & 0x80) == 0 {
+                    valid = true;
+                    break;
+                }
+                shift += 7;
+            }
+            if !valid {
+                break;
+            }
+            val as usize
+        } else {
+            obu.len().saturating_sub(pos)
+        };
+
+        if obu_type == 1 {
+            // OBU_SEQUENCE_HEADER
+            return true;
+        }
+        if (obu_type == 3 || obu_type == 6) && pos < obu.len() {
+            // OBU_FRAME_HEADER (3) or OBU_FRAME (6):
+            // bit 7 = show_existing_frame (must be 0), bits 6..5 = frame_type (0 = KEY_FRAME)
+            let b0 = obu[pos];
+            if (b0 & 0xE0) == 0 {
+                return true;
+            }
+        }
+        if payload_len > obu.len().saturating_sub(pos) {
+            break;
+        }
+        pos += payload_len;
+    }
+    false
+}
+
+pub fn video_payload_contains_keyframe(codec: VideoCodecType, payload: &[u8]) -> bool {
+    match codec {
+        VideoCodecType::H264 => h264_contains_keyframe(payload),
+        VideoCodecType::Hevc => hevc_contains_keyframe(payload),
+        VideoCodecType::Av1 => av1_contains_keyframe(payload),
+        VideoCodecType::TileDelta => payload.first().copied().unwrap_or(0) & 1 != 0,
+    }
+}
+
 /// Computes even, macroblock-friendly scaled dimensions for Dynamic Resolution Scaling (DRS).
 pub fn scaled_dimensions(src_w: u32, src_h: u32, scale: f32) -> (u32, u32) {
     let s = scale.clamp(0.45, 1.0);

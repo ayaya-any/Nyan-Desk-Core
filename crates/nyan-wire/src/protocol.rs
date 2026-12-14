@@ -32,10 +32,14 @@ pub enum MsgType {
     Disconnect = 0x0106,
     /// Optional backward-compatible receiver telemetry & frame ACK (27 bytes).
     NetworkFeedback = 0x0107,
+    /// Optional backward-compatible codec & transport capability negotiation (12 bytes).
+    CodecCapabilities = 0x0108,
 
     // Media Streams
     VideoFrame = 0x0200,
     AudioFrame = 0x0201,
+    /// Optional Hybrid 4:4:4 crisp still-frame refresh (same payload format as `VideoFrameMsg`).
+    StillFrame = 0x0202,
 
     // Remote Input & Clipboard
     MouseEvent = 0x0300,
@@ -73,8 +77,10 @@ impl MsgType {
             0x0105 => Some(Self::RequestKeyframe),
             0x0106 => Some(Self::Disconnect),
             0x0107 => Some(Self::NetworkFeedback),
+            0x0108 => Some(Self::CodecCapabilities),
             0x0200 => Some(Self::VideoFrame),
             0x0201 => Some(Self::AudioFrame),
+            0x0202 => Some(Self::StillFrame),
             0x0300 => Some(Self::MouseEvent),
             0x0301 => Some(Self::KeyEvent),
             0x0302 => Some(Self::SpecialAction),
@@ -105,12 +111,13 @@ impl MsgType {
             | Self::RequestKeyframe
             | Self::Disconnect
             | Self::NetworkFeedback
+            | Self::CodecCapabilities
             | Self::MouseEvent
             | Self::KeyEvent
             | Self::SpecialAction => PacketPriority::Critical,
 
             Self::AudioFrame => PacketPriority::Audio,
-            Self::VideoFrame => PacketPriority::Video,
+            Self::VideoFrame | Self::StillFrame => PacketPriority::Video,
 
             Self::ClipboardText
             | Self::FileListRequest
@@ -150,12 +157,16 @@ pub enum VideoCodecType {
     TileDelta = 0,
     #[default]
     H264 = 1,
+    Hevc = 2,
+    Av1 = 3,
 }
 
 impl VideoCodecType {
     pub const fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::H264,
+            2 => Self::Hevc,
+            3 => Self::Av1,
             _ => Self::TileDelta,
         }
     }
@@ -164,8 +175,109 @@ impl VideoCodecType {
         match self {
             Self::TileDelta => "Tile-Delta",
             Self::H264 => "H.264",
+            Self::Hevc => "H.265",
+            Self::Av1 => "AV1",
         }
     }
+
+    pub const fn cap_bit(self) -> u16 {
+        match self {
+            Self::TileDelta => CODEC_CAP_TILE_DELTA,
+            Self::H264 => CODEC_CAP_H264,
+            Self::Hevc => CODEC_CAP_HEVC,
+            Self::Av1 => CODEC_CAP_AV1,
+        }
+    }
+}
+
+pub const CODEC_CAP_TILE_DELTA: u16 = 1 << 0;
+pub const CODEC_CAP_H264: u16 = 1 << 1;
+pub const CODEC_CAP_HEVC: u16 = 1 << 2;
+pub const CODEC_CAP_AV1: u16 = 1 << 3;
+pub const CODEC_CAP_HEVC_444: u16 = 1 << 4;
+pub const CODEC_CAP_HYBRID_STILL: u16 = 1 << 5;
+pub const CODEC_CAP_UDP_MEDIA_DATAGRAM: u16 = 1 << 6;
+
+pub const CODEC_CAP_FLAG_AUTO_SELECT: u8 = 0x01;
+pub const CODEC_CAP_FLAG_PREFER_444: u8 = 0x02;
+pub const CODEC_CAP_FLAG_ENABLE_HYBRID_STILL: u8 = 0x04;
+pub const CODEC_CAP_FLAG_ENABLE_UDP_FEC: u8 = 0x08;
+
+/// Optional codec & transport capability exchange (`MsgType::CodecCapabilities = 0x0108`, 12 bytes LE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodecCapabilitiesMsg {
+    pub encode_caps: u16,
+    pub decode_caps: u16,
+    pub max_width: u16,
+    pub max_height: u16,
+    pub max_fps: u8,
+    pub flags: u8,
+    pub reserved: u16,
+}
+
+impl Default for CodecCapabilitiesMsg {
+    fn default() -> Self {
+        Self {
+            encode_caps: CODEC_CAP_TILE_DELTA | CODEC_CAP_H264,
+            decode_caps: CODEC_CAP_TILE_DELTA | CODEC_CAP_H264,
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 60,
+            flags: CODEC_CAP_FLAG_AUTO_SELECT
+                | CODEC_CAP_FLAG_ENABLE_HYBRID_STILL
+                | CODEC_CAP_FLAG_ENABLE_UDP_FEC,
+            reserved: 0,
+        }
+    }
+}
+
+/// Deterministic codec selection across all platforms:
+/// - When `auto_select` is true: prefers `AV1 > HEVC > H.264 > Tile-Delta` within `host_encode_caps & client_decode_caps`.
+/// - When `auto_select` is false: honors `requested` if mutually supported, otherwise falls back down `AV1 > HEVC > H.264 > Tile-Delta`.
+pub const fn negotiate_video_codec(
+    host_encode_caps: u16,
+    client_decode_caps: u16,
+    requested: VideoCodecType,
+    auto_select: bool,
+) -> VideoCodecType {
+    let common = host_encode_caps & client_decode_caps;
+    if !auto_select && (common & requested.cap_bit()) != 0 {
+        return requested;
+    }
+    if (common & CODEC_CAP_AV1) != 0 {
+        VideoCodecType::Av1
+    } else if (common & CODEC_CAP_HEVC) != 0 {
+        VideoCodecType::Hevc
+    } else if (common & CODEC_CAP_H264) != 0 {
+        VideoCodecType::H264
+    } else {
+        VideoCodecType::TileDelta
+    }
+}
+
+pub fn serialize_codec_capabilities(msg: &CodecCapabilitiesMsg) -> Vec<u8> {
+    let mut w = WireWriter::with_capacity(12);
+    w.write_u16(msg.encode_caps)
+        .write_u16(msg.decode_caps)
+        .write_u16(msg.max_width)
+        .write_u16(msg.max_height)
+        .write_u8(msg.max_fps)
+        .write_u8(msg.flags)
+        .write_u16(msg.reserved);
+    w.finish()
+}
+
+pub fn deserialize_codec_capabilities(data: &[u8]) -> WireResult<CodecCapabilitiesMsg> {
+    let mut r = WireReader::new(data);
+    Ok(CodecCapabilitiesMsg {
+        encode_caps: r.read_u16()?,
+        decode_caps: r.read_u16()?,
+        max_width: r.read_u16()?,
+        max_height: r.read_u16()?,
+        max_fps: r.read_u8()?,
+        flags: r.read_u8()?,
+        reserved: if r.remaining() >= 2 { r.read_u16()? } else { 0 },
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
@@ -1138,5 +1250,47 @@ mod tests {
         };
         assert!(serialized_video_frame_is_key(&serialize_video_frame(&key_vf)));
         assert!(!serialized_video_frame_is_key(&serialize_video_frame(&p_vf)));
+    }
+
+    #[test]
+    fn codec_capabilities_and_negotiation_contract() {
+        let caps = CodecCapabilitiesMsg {
+            encode_caps: CODEC_CAP_TILE_DELTA | CODEC_CAP_H264 | CODEC_CAP_HEVC | CODEC_CAP_AV1 | CODEC_CAP_HEVC_444,
+            decode_caps: CODEC_CAP_TILE_DELTA | CODEC_CAP_H264 | CODEC_CAP_HEVC | CODEC_CAP_HYBRID_STILL | CODEC_CAP_UDP_MEDIA_DATAGRAM,
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 60,
+            flags: CODEC_CAP_FLAG_AUTO_SELECT | CODEC_CAP_FLAG_ENABLE_HYBRID_STILL | CODEC_CAP_FLAG_ENABLE_UDP_FEC,
+            reserved: 0,
+        };
+        let raw = serialize_codec_capabilities(&caps);
+        assert_eq!(raw.len(), 12);
+        assert_eq!(deserialize_codec_capabilities(&raw).unwrap(), caps);
+        assert_eq!(MsgType::CodecCapabilities.priority(), PacketPriority::Critical);
+        assert_eq!(MsgType::StillFrame.priority(), PacketPriority::Video);
+
+        // Auto negotiation chooses highest common codec (AV1 > HEVC > H264 > TileDelta)
+        assert_eq!(
+            negotiate_video_codec(caps.encode_caps, caps.decode_caps, VideoCodecType::H264, true),
+            VideoCodecType::Hevc
+        );
+        assert_eq!(
+            negotiate_video_codec(
+                caps.encode_caps,
+                caps.decode_caps | CODEC_CAP_AV1,
+                VideoCodecType::H264,
+                true
+            ),
+            VideoCodecType::Av1
+        );
+        // Manual preference respected if mutually supported, falls back gracefully if unsupported
+        assert_eq!(
+            negotiate_video_codec(caps.encode_caps, caps.decode_caps, VideoCodecType::H264, false),
+            VideoCodecType::H264
+        );
+        assert_eq!(
+            negotiate_video_codec(caps.encode_caps, caps.decode_caps, VideoCodecType::Av1, false),
+            VideoCodecType::Hevc
+        );
     }
 }

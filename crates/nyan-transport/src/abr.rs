@@ -30,6 +30,7 @@ pub struct TransportTelemetry {
     pub estimated_bandwidth_bps: u32,
     pub loss_rate: f32,
     pub cwnd_packets: f32,
+    pub fec_recovered_frames: u64,
 }
 
 /// Output control decision produced by `AdaptiveBitrateController::evaluate`.
@@ -47,6 +48,7 @@ pub struct AdaptDecision {
     pub queuing_delay_ms: u32,
     pub estimated_bandwidth_bps: u32,
     pub in_flight_frames: usize,
+    pub fec_overhead_ratio: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -549,8 +551,26 @@ impl AdaptiveBitrateController {
         let (scaled_width, scaled_height) =
             Self::compute_even_dimensions(self.source_width, self.source_height, self.render_scale);
 
+        // Adaptive FEC overhead reservation so RS parity never pushes total wire rate over bottleneck
+        let fec_overhead_ratio = if self.loss_rate < 0.005 {
+            0.0
+        } else if self.loss_rate < 0.02 {
+            0.12
+        } else if self.loss_rate < 0.05 {
+            0.22
+        } else {
+            0.35
+        };
+        let net_video_bps = if fec_overhead_ratio > 0.0 {
+            ((self.target_video_bitrate_bps as f32) / (1.0 + fec_overhead_ratio))
+                .round()
+                .max(MIN_VIDEO_BITRATE_BPS as f32) as u32
+        } else {
+            self.target_video_bitrate_bps
+        };
+
         AdaptDecision {
-            target_video_bitrate_bps: self.target_video_bitrate_bps,
+            target_video_bitrate_bps: net_video_bps,
             render_scale: self.render_scale,
             scaled_width,
             scaled_height,
@@ -562,6 +582,7 @@ impl AdaptiveBitrateController {
             queuing_delay_ms: effective_queue_ms,
             estimated_bandwidth_bps: self.estimated_bandwidth_bps,
             in_flight_frames: self.in_flight_frames,
+            fec_overhead_ratio,
         }
     }
 

@@ -607,9 +607,97 @@ unsafe fn nv12_to_bgra_sse2(
     }
 }
 
+/// Converts BGRA (`bgra_stride`) into packed 4:4:4 AYUV (`[V, U, Y, A=255]`, `MFVideoFormat_AYUV`)
+/// for full-chroma HEVC 4:4:4 crisp text streaming.
+pub fn bgra_to_ayuv(
+    bgra: &[u8],
+    bgra_stride: usize,
+    width: usize,
+    height: usize,
+    ayuv_out: &mut [u8],
+    ayuv_stride: usize,
+) {
+    for y in 0..height {
+        let src = &bgra[y * bgra_stride..y * bgra_stride + width * 4];
+        let dst = &mut ayuv_out[y * ayuv_stride..y * ayuv_stride + width * 4];
+        for x in 0..width {
+            let p = x * 4;
+            let b = src[p] as i32;
+            let g = src[p + 1] as i32;
+            let r = src[p + 2] as i32;
+            let yy = clamp_u8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+            let uu = clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+            let vv = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+            dst[p] = vv;
+            dst[p + 1] = uu;
+            dst[p + 2] = yy;
+            dst[p + 3] = 255;
+        }
+    }
+}
+
+/// Converts packed 4:4:4 AYUV (`[V, U, Y, A]`, `MFVideoFormat_AYUV`) back to 32-bit BGRA.
+pub fn ayuv_to_bgra(
+    ayuv: &[u8],
+    ayuv_stride: usize,
+    width: usize,
+    height: usize,
+    bgra_out: &mut [u8],
+    bgra_stride: usize,
+) {
+    for y in 0..height {
+        let src = &ayuv[y * ayuv_stride..y * ayuv_stride + width * 4];
+        let dst = &mut bgra_out[y * bgra_stride..y * bgra_stride + width * 4];
+        for x in 0..width {
+            let p = x * 4;
+            let e = src[p] as i32 - 128; // V
+            let d = src[p + 1] as i32 - 128; // U
+            let c = src[p + 2] as i32 - 16; // Y
+            let r = (298 * c + 409 * e + 128) >> 8;
+            let g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+            let b = (298 * c + 516 * d + 128) >> 8;
+            dst[p] = clamp_u8(b);
+            dst[p + 1] = clamp_u8(g);
+            dst[p + 2] = clamp_u8(r);
+            dst[p + 3] = 255;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ayuv_444_preserves_chroma_edges_for_crisp_text() {
+        let w = 16usize;
+        let h = 16usize;
+        let mut bgra = vec![0u8; w * h * 4];
+        // Red 1px vertical text stroke on dark IDE background (the classic 4:2:0 blur stress test)
+        for y in 0..h {
+            for x in 0..w {
+                let p = (y * w + x) * 4;
+                if x % 2 == 0 {
+                    bgra[p] = 20;
+                    bgra[p + 1] = 20;
+                    bgra[p + 2] = 240;
+                } else {
+                    bgra[p] = 30;
+                    bgra[p + 1] = 24;
+                    bgra[p + 2] = 24;
+                }
+                bgra[p + 3] = 255;
+            }
+        }
+        let mut ayuv = vec![0u8; w * h * 4];
+        let mut restored = vec![0u8; w * h * 4];
+        bgra_to_ayuv(&bgra, w * 4, w, h, &mut ayuv, w * 4);
+        ayuv_to_bgra(&ayuv, w * 4, w, h, &mut restored, w * 4);
+        for i in 0..bgra.len() {
+            let diff = (bgra[i] as i32 - restored[i] as i32).abs();
+            assert!(diff <= 4, "4:4:4 AYUV roundtrip drift too high at {i}: {diff}");
+        }
+    }
 
     #[test]
     fn simd_bgra_nv12_roundtrip_matches_scalar_exactly() {

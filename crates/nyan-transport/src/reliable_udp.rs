@@ -14,6 +14,7 @@
 //! - Coalesced / delayed ACK (every 2nd in-order packet or 8ms timer; immediate on SACK gap).
 
 use crate::abr::TransportTelemetry;
+use crate::fec::{PKT_MEDIA_ACK, PKT_MEDIA_DATAGRAM};
 use parking_lot::RwLock;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::{BTreeMap, VecDeque};
@@ -36,8 +37,8 @@ const PKT_PUNCH: u8 = 1;
 const PKT_PUNCH_ACK: u8 = 2;
 const PKT_DATA: u8 = 3;
 const PKT_ACK: u8 = 4;
-const PKT_CLOSE: u8 = 5;
-const PKT_KEEPALIVE: u8 = 6;
+const PKT_KEEPALIVE: u8 = 5;
+const PKT_CLOSE: u8 = 6;
 
 const MIN_CWND: f64 = 4.0;
 const INITIAL_CWND: f64 = 14.0;
@@ -126,8 +127,9 @@ fn adapt_target_addr(socket_is_v6: bool, addr: SocketAddr) -> Option<SocketAddr>
     }
 }
 
-fn encode_packet(
+fn encode_packet_with_flags(
     pkt_type: u8,
+    flags: u8,
     seq: u32,
     ack: u32,
     sack_mask: u32,
@@ -136,7 +138,7 @@ fn encode_packet(
     let mut buf = Vec::with_capacity(UDP_HEADER_SIZE + payload.len());
     buf.extend_from_slice(&UDP_MAGIC.to_be_bytes());
     buf.push(pkt_type);
-    buf.push(0);
+    buf.push(flags);
     buf.extend_from_slice(&seq.to_be_bytes());
     buf.extend_from_slice(&ack.to_be_bytes());
     buf.extend_from_slice(&sack_mask.to_be_bytes());
@@ -145,9 +147,20 @@ fn encode_packet(
     buf
 }
 
+fn encode_packet(
+    pkt_type: u8,
+    seq: u32,
+    ack: u32,
+    sack_mask: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    encode_packet_with_flags(pkt_type, 0, seq, ack, sack_mask, payload)
+}
+
 #[derive(Debug)]
 struct ParsedPacket<'a> {
     pkt_type: u8,
+    flags: u8,
     seq: u32,
     ack: u32,
     sack_mask: u32,
@@ -163,6 +176,7 @@ fn decode_packet(raw: &[u8]) -> Option<ParsedPacket<'_>> {
         return None;
     }
     let pkt_type = raw[2];
+    let flags = raw[3];
     let seq = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
     let ack = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
     let sack_mask = u32::from_be_bytes([raw[12], raw[13], raw[14], raw[15]]);
@@ -172,11 +186,27 @@ fn decode_packet(raw: &[u8]) -> Option<ParsedPacket<'_>> {
     }
     Some(ParsedPacket {
         pkt_type,
+        flags,
         seq,
         ack,
         sack_mask,
         payload: &raw[UDP_HEADER_SIZE..UDP_HEADER_SIZE + payload_len],
     })
+}
+
+/// Incoming zero-HoL `PKT_MEDIA_DATAGRAM` packet extracted straight from the P2P UDP socket.
+#[derive(Debug, Clone)]
+pub struct IncomingMediaDatagram {
+    pub flags: u8,
+    pub media_pkt_seq: u32,
+    pub media_frame_id: u32,
+    pub header_meta: u32,
+    pub payload: Vec<u8>,
+}
+
+struct OutgoingMediaDatagram {
+    raw_bytes: Vec<u8>,
+    immediate: bool,
 }
 
 struct InFlightChunk {
@@ -194,7 +224,9 @@ pub struct ReliableUdpChannel {
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
     tx_queue: mpsc::UnboundedSender<Vec<u8>>,
+    tx_media_queue: mpsc::UnboundedSender<OutgoingMediaDatagram>,
     rx_stream: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
+    rx_media_stream: Option<mpsc::UnboundedReceiver<IncomingMediaDatagram>>,
     pending_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     close_notify: Arc<Notify>,
@@ -206,6 +238,7 @@ pub struct ReliableUdpChannel {
 pub struct ReliableUdpWriter {
     peer_addr: SocketAddr,
     tx_queue: mpsc::UnboundedSender<Vec<u8>>,
+    tx_media_queue: mpsc::UnboundedSender<OutgoingMediaDatagram>,
     pending_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     close_notify: Arc<Notify>,
@@ -214,6 +247,7 @@ pub struct ReliableUdpWriter {
 
 pub struct ReliableUdpReader {
     rx_stream: mpsc::UnboundedReceiver<Vec<u8>>,
+    rx_media_stream: mpsc::UnboundedReceiver<IncomingMediaDatagram>,
 }
 
 impl ReliableUdpWriter {
@@ -231,6 +265,61 @@ impl ReliableUdpWriter {
         self.pending_bytes.fetch_add(data.len(), Ordering::Relaxed);
         self.tx_queue
             .send(data.to_vec())
+            .map_err(|_| UdpChannelError::Closed)
+    }
+
+    /// Sends one zero-HoL `PKT_MEDIA_DATAGRAM` shard over the established P2P UDP socket.
+    pub fn send_media_datagram(
+        &self,
+        flags: u8,
+        media_pkt_seq: u32,
+        media_frame_id: u32,
+        header_meta: u32,
+        payload: &[u8],
+    ) -> Result<(), UdpChannelError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(UdpChannelError::Closed);
+        }
+        let raw_bytes = encode_packet_with_flags(
+            PKT_MEDIA_DATAGRAM,
+            flags,
+            media_pkt_seq,
+            media_frame_id,
+            header_meta,
+            payload,
+        );
+        self.tx_media_queue
+            .send(OutgoingMediaDatagram {
+                raw_bytes,
+                immediate: false,
+            })
+            .map_err(|_| UdpChannelError::Closed)
+    }
+
+    /// Sends a lightweight `PKT_MEDIA_ACK` telemetry packet reporting datagram loss & FEC recovery.
+    pub fn send_media_ack(
+        &self,
+        highest_completed_frame_id: u32,
+        rx_delta: u32,
+        lost_delta: u32,
+        fec_recovered_delta: u32,
+    ) -> Result<(), UdpChannelError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(UdpChannelError::Closed);
+        }
+        let raw_bytes = encode_packet_with_flags(
+            PKT_MEDIA_ACK,
+            0,
+            highest_completed_frame_id,
+            rx_delta,
+            lost_delta,
+            &fec_recovered_delta.to_be_bytes(),
+        );
+        self.tx_media_queue
+            .send(OutgoingMediaDatagram {
+                raw_bytes,
+                immediate: true,
+            })
             .map_err(|_| UdpChannelError::Closed)
     }
 
@@ -252,9 +341,26 @@ impl ReliableUdpWriter {
     }
 }
 
+pub enum UdpIncomingEvent {
+    StreamChunk(Vec<u8>),
+    MediaDatagram(IncomingMediaDatagram),
+}
+
 impl ReliableUdpReader {
     pub async fn recv_chunk(&mut self) -> Option<Vec<u8>> {
         self.rx_stream.recv().await
+    }
+
+    pub async fn recv_media_datagram(&mut self) -> Option<IncomingMediaDatagram> {
+        self.rx_media_stream.recv().await
+    }
+
+    pub async fn recv_any(&mut self) -> Option<UdpIncomingEvent> {
+        tokio::select! {
+            biased;
+            m = self.rx_media_stream.recv() => m.map(UdpIncomingEvent::MediaDatagram),
+            c = self.rx_stream.recv() => c.map(UdpIncomingEvent::StreamChunk),
+        }
     }
 }
 
@@ -319,9 +425,12 @@ impl PreparedUdpSocket {
             return Err(UdpChannelError::NoEndpoints);
         }
 
-        let mut punch_payload = Vec::with_capacity(PUNCH_PREFIX.len() + session_token.len());
-        punch_payload.extend_from_slice(PUNCH_PREFIX);
-        punch_payload.extend_from_slice(session_token.as_bytes());
+        // Wire-compatible with Android & C++ ReliableUdpChannel: raw ASCII session_token
+        // (also accepts legacy "NYAN-PUNCH:<token>" on receive for full interoperability).
+        let punch_payload = session_token.as_bytes().to_vec();
+        let mut legacy_punch_payload = Vec::with_capacity(PUNCH_PREFIX.len() + session_token.len());
+        legacy_punch_payload.extend_from_slice(PUNCH_PREFIX);
+        legacy_punch_payload.extend_from_slice(session_token.as_bytes());
 
         let punch_pkt = encode_packet(PKT_PUNCH, 0, 0, 0, &punch_payload);
         let punch_ack_pkt = encode_packet(PKT_PUNCH_ACK, 0, 0, 0, &punch_payload);
@@ -356,15 +465,18 @@ impl PreparedUdpSocket {
                 res = self.socket.recv_from(&mut recv_buf) => {
                     let (n, from) = res?;
                     if let Some(pkt) = decode_packet(&recv_buf[..n]) {
-                        if pkt.payload == punch_payload.as_slice() {
+                        let matches_token = pkt.payload == punch_payload.as_slice()
+                            || pkt.payload == legacy_punch_payload.as_slice();
+                        if matches_token {
+                            let reply_ack = encode_packet(PKT_PUNCH_ACK, 0, 0, 0, pkt.payload);
                             if pkt.pkt_type == PKT_PUNCH {
                                 peer_addr = Some(from);
                                 got_peer_punch = true;
-                                let _ = self.socket.send_to(&punch_ack_pkt, from).await;
+                                let _ = self.socket.send_to(&reply_ack, from).await;
                                 let _ = self.socket.send_to(&punch_pkt, from).await;
                             } else if pkt.pkt_type == PKT_PUNCH_ACK {
                                 peer_addr = Some(from);
-                                let _ = self.socket.send_to(&punch_ack_pkt, from).await;
+                                let _ = self.socket.send_to(&reply_ack, from).await;
                                 break;
                             }
                         }
@@ -394,7 +506,9 @@ impl ReliableUdpChannel {
         punch_payload: Vec<u8>,
     ) -> Self {
         let (tx_queue, rx_queue) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx_media_queue, rx_media_queue) = mpsc::unbounded_channel::<OutgoingMediaDatagram>();
         let (tx_stream, rx_stream) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx_media_stream, rx_media_stream) = mpsc::unbounded_channel::<IncomingMediaDatagram>();
         let pending_bytes = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicBool::new(false));
         let close_notify = Arc::new(Notify::new());
@@ -405,6 +519,7 @@ impl ReliableUdpChannel {
             estimated_bandwidth_bps: 0,
             loss_rate: 0.0,
             cwnd_packets: INITIAL_CWND as f32,
+            fec_recovered_frames: 0,
         }));
 
         let task_pending = Arc::clone(&pending_bytes);
@@ -418,7 +533,9 @@ impl ReliableUdpChannel {
                 peer_addr,
                 punch_payload,
                 rx_queue,
+                rx_media_queue,
                 tx_stream,
+                tx_media_stream,
                 task_pending,
                 task_closed,
                 task_close_notify,
@@ -431,7 +548,9 @@ impl ReliableUdpChannel {
             local_addr,
             peer_addr,
             tx_queue,
+            tx_media_queue,
             rx_stream: Some(rx_stream),
+            rx_media_stream: Some(rx_media_stream),
             pending_bytes,
             closed,
             close_notify,
@@ -452,15 +571,26 @@ impl ReliableUdpChannel {
             .rx_stream
             .take()
             .expect("ReliableUdpChannel::split called once");
+        let rx_media_stream = self
+            .rx_media_stream
+            .take()
+            .expect("ReliableUdpChannel::split called once");
         let writer = ReliableUdpWriter {
             peer_addr: self.peer_addr,
             tx_queue: self.tx_queue,
+            tx_media_queue: self.tx_media_queue,
             pending_bytes: self.pending_bytes,
             closed: self.closed,
             close_notify: self.close_notify,
             telemetry: self.telemetry,
         };
-        (ReliableUdpReader { rx_stream }, writer)
+        (
+            ReliableUdpReader {
+                rx_stream,
+                rx_media_stream,
+            },
+            writer,
+        )
     }
 }
 
@@ -470,15 +600,19 @@ async fn run_udp_loop(
     peer_addr: SocketAddr,
     punch_payload: Vec<u8>,
     mut rx_queue: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut rx_media_queue: mpsc::UnboundedReceiver<OutgoingMediaDatagram>,
     tx_stream: mpsc::UnboundedSender<Vec<u8>>,
+    tx_media_stream: mpsc::UnboundedSender<IncomingMediaDatagram>,
     pending_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     close_notify: Arc<Notify>,
     telemetry_out: Arc<RwLock<TransportTelemetry>>,
 ) {
     let mut unsent_chunks: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut unsent_media: VecDeque<Vec<u8>> = VecDeque::new();
     let mut in_flight: BTreeMap<u32, InFlightChunk> = BTreeMap::new();
     let mut next_send_seq: u32 = 1;
+    let mut total_fec_recovered: u64 = 0;
 
     // Receiver reorder buffer
     let mut next_recv_seq: u32 = 1;
@@ -541,6 +675,20 @@ async fn run_udp_loop(
                 let close_pkt = encode_packet(PKT_CLOSE, 0, next_recv_seq, 0, &[]);
                 let _ = socket.send_to(&close_pkt, peer_addr).await;
                 break;
+            }
+
+            maybe_media = rx_media_queue.recv() => {
+                if let Some(m) = maybe_media {
+                    if m.immediate {
+                        let _ = socket.send_to(&m.raw_bytes, peer_addr).await;
+                    } else {
+                        // Bounded non-blocking media queue (max 96 datagrams ~ 100 KB) prevents latency pile-up
+                        if unsent_media.len() >= 96 {
+                            unsent_media.pop_front();
+                        }
+                        unsent_media.push_back(m.raw_bytes);
+                    }
+                }
             }
 
             maybe_data = rx_queue.recv() => {
@@ -735,6 +883,38 @@ async fn run_udp_loop(
                             }
                         }
                     }
+                    PKT_MEDIA_DATAGRAM => {
+                        let _ = tx_media_stream.send(IncomingMediaDatagram {
+                            flags: pkt.flags,
+                            media_pkt_seq: pkt.seq,
+                            media_frame_id: pkt.ack,
+                            header_meta: pkt.sack_mask,
+                            payload: pkt.payload.to_vec(),
+                        });
+                    }
+                    PKT_MEDIA_ACK => {
+                        let rx_delta = pkt.ack;
+                        let lost_delta = pkt.sack_mask;
+                        let fec_delta = if pkt.payload.len() >= 4 {
+                            u32::from_be_bytes([
+                                pkt.payload[0],
+                                pkt.payload[1],
+                                pkt.payload[2],
+                                pkt.payload[3],
+                            ])
+                        } else {
+                            0
+                        };
+                        total_fec_recovered = total_fec_recovered.saturating_add(fec_delta as u64);
+                        let total = rx_delta.saturating_add(lost_delta);
+                        if total > 0 {
+                            let media_loss = (lost_delta as f32 / total as f32).clamp(0.0, 1.0);
+                            ewma_loss = ewma_loss * 0.55 + media_loss * 0.45;
+                            let mut t = telemetry_out.write();
+                            t.loss_rate = ewma_loss;
+                            t.fec_recovered_frames = total_fec_recovered;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -794,6 +974,7 @@ async fn run_udp_loop(
                         estimated_bandwidth_bps: estimated_bw_bps,
                         loss_rate: ewma_loss,
                         cwnd_packets: cwnd as f32,
+                        fec_recovered_frames: total_fec_recovered,
                     };
                 }
 
@@ -842,6 +1023,19 @@ async fn run_udp_loop(
                     cwnd = MIN_CWND;
                     rto_ms = (rto_ms * 3 / 2).min(MAX_RTO_MS);
                 }
+            }
+        }
+
+        // Send zero-HoL media datagrams paced by token bucket (never blocked by PKT_DATA ARQ!)
+        while !unsent_media.is_empty() && pacing_tokens >= 1.0 {
+            let Some(pkt_bytes) = unsent_media.pop_front() else {
+                break;
+            };
+            if socket.send_to(&pkt_bytes, peer_addr).await.is_ok() {
+                pacing_tokens -= 1.0;
+            } else {
+                unsent_media.push_front(pkt_bytes);
+                break;
             }
         }
 

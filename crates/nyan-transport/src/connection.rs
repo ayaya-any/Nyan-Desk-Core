@@ -11,16 +11,24 @@
 //!   on low-bandwidth connections.
 
 use crate::abr::TransportTelemetry;
+use crate::fec::{
+    build_media_shard_aad, fec_encode_frame, pack_media_header_meta, recommended_fec_parity,
+    MediaDatagramReassembler, MAX_DATA_SHARDS, MAX_MEDIA_SHARD_BYTES, MEDIA_DATAGRAM_META_SIZE,
+    MEDIA_NONCE_HIGH_BIT,
+};
 use crate::qos::{encode_wire_frame, FrameDecoder, FramingError, PriorityFrameQueue};
-use crate::reliable_udp::{ReliableUdpChannel, ReliableUdpReader, ReliableUdpWriter};
+use crate::reliable_udp::{
+    ReliableUdpChannel, ReliableUdpReader, ReliableUdpWriter, UdpIncomingEvent,
+};
 use nyan_crypto::{build_frame_aad, Aes256GcmCipher, CryptoError};
-use nyan_wire::{MsgType, PacketPriority};
+use nyan_wire::{serialized_video_frame_is_key, MsgType, PacketPriority};
 use parking_lot::Mutex;
 use socket2::SockRef;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -57,10 +65,12 @@ struct SharedWriterState {
     queue: Mutex<PriorityFrameQueue>,
     notify: Notify,
     encryption_enabled: AtomicBool,
+    udp_media_datagrams_enabled: AtomicBool,
     closed: AtomicBool,
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
     in_flight_write_bytes: AtomicUsize,
+    fec_recovered_rx: AtomicU64,
 }
 
 /// Cloneable async writer handle for sending prioritized frames and inspecting backlog/stats.
@@ -80,6 +90,24 @@ impl SecureWriter {
 
     pub fn is_udp(&self) -> bool {
         self.is_udp
+    }
+
+    /// Enables Stage 4 zero-HoL encrypted UDP media datagrams + adaptive GF(256) RS-FEC
+    /// for `VideoFrame` and `AudioFrame` on P2P UDP connections once both peers negotiate support.
+    pub fn enable_udp_media_datagrams(&self, enabled: bool) {
+        if self.is_udp {
+            self.shared
+                .udp_media_datagrams_enabled
+                .store(enabled, Ordering::Release);
+        }
+    }
+
+    pub fn udp_media_datagrams_enabled(&self) -> bool {
+        self.is_udp && self.shared.udp_media_datagrams_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn fec_recovered_rx_frames(&self) -> u64 {
+        self.shared.fec_recovered_rx.load(Ordering::Relaxed)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -200,6 +228,10 @@ pub struct SecureReader {
     recv_seq: u64,
     read_buf: Vec<u8>,
     shared: Arc<SharedWriterState>,
+    udp_ack_writer: Option<ReliableUdpWriter>,
+    media_reassembler: MediaDatagramReassembler,
+    last_media_ack: Instant,
+    media_rx_since_ack: u32,
 }
 
 impl SecureReader {
@@ -210,8 +242,8 @@ impl SecureReader {
     }
 
     /// Receives and decodes (and decrypts, once enabled) the next protocol frame.
-    /// Unknown optional message types (e.g., future extensions) are transparently skipped after
-    /// decrypting/advancing the AEAD sequence counter so forward compatibility is preserved.
+    /// On P2P UDP connections, concurrently receives reliable ordered stream frames AND
+    /// zero-HoL RS-FEC media datagrams without ever blocking video/audio behind stream retransmits.
     pub async fn recv_frame(&mut self) -> Result<IncomingFrame, ConnectionError> {
         loop {
             while let Some(raw) = self.decoder.next_frame()? {
@@ -227,7 +259,6 @@ impl SecureReader {
                 if let Some(msg_type) = MsgType::from_code(raw.msg_type_code) {
                     return Ok(IncomingFrame { msg_type, payload });
                 }
-                // Forward-compatible: unknown message type was already decrypted with its seq, skip it.
                 tracing::debug!(code = raw.msg_type_code, "skipping unknown NyanWire message type");
             }
 
@@ -244,14 +275,60 @@ impl SecureReader {
                     self.decoder.push(&self.read_buf[..n]);
                 }
                 ReaderTransport::Udp(udp_rx) => {
-                    let Some(chunk) = udp_rx.recv_chunk().await else {
+                    let Some(event) = udp_rx.recv_any().await else {
                         self.shared.closed.store(true, Ordering::SeqCst);
                         return Err(ConnectionError::Closed);
                     };
-                    self.shared
-                        .bytes_received
-                        .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                    self.decoder.push(&chunk);
+                    match event {
+                        UdpIncomingEvent::MediaDatagram(md) => {
+                            self.shared
+                                .bytes_received
+                                .fetch_add((md.payload.len() + 18) as u64, Ordering::Relaxed);
+                            if let Some(cipher) = &self.recv_cipher {
+                                self.media_rx_since_ack = self.media_rx_since_ack.saturating_add(1);
+                                let completed = self.media_reassembler.ingest_shard(
+                                    cipher,
+                                    md.media_pkt_seq,
+                                    md.media_frame_id,
+                                    md.header_meta,
+                                    &md.payload,
+                                );
+                                if self.media_rx_since_ack >= 12
+                                    || self.last_media_ack.elapsed() >= Duration::from_millis(120)
+                                {
+                                    if let (Some(ack_w), Some(stats)) =
+                                        (&self.udp_ack_writer, self.media_reassembler.take_ack_stats())
+                                    {
+                                        let _ = ack_w.send_media_ack(
+                                            stats.highest_completed_frame_id,
+                                            stats.received_datagrams_delta,
+                                            stats.lost_datagrams_delta,
+                                            stats.fec_recovered_frames_delta,
+                                        );
+                                        self.last_media_ack = Instant::now();
+                                        self.media_rx_since_ack = 0;
+                                    }
+                                }
+                                if let Some(done) = completed {
+                                    if done.fec_recovered {
+                                        self.shared
+                                            .fec_recovered_rx
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    return Ok(IncomingFrame {
+                                        msg_type: done.msg_type,
+                                        payload: done.payload,
+                                    });
+                                }
+                            }
+                        }
+                        UdpIncomingEvent::StreamChunk(chunk) => {
+                            self.shared
+                                .bytes_received
+                                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                            self.decoder.push(&chunk);
+                        }
+                    }
                 }
             }
         }
@@ -277,10 +354,12 @@ impl SecureConnection {
             queue: Mutex::new(PriorityFrameQueue::new()),
             notify: Notify::new(),
             encryption_enabled: AtomicBool::new(false),
+            udp_media_datagrams_enabled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             bytes_sent: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
             in_flight_write_bytes: AtomicUsize::new(0),
+            fec_recovered_rx: AtomicU64::new(0),
         });
         let (control_tx, control_rx) = mpsc::unbounded_channel();
 
@@ -296,6 +375,10 @@ impl SecureConnection {
             recv_seq: 0,
             read_buf: vec![0u8; 64 * 1024],
             shared: Arc::clone(&shared),
+            udp_ack_writer: None,
+            media_reassembler: MediaDatagramReassembler::new(),
+            last_media_ack: Instant::now(),
+            media_rx_since_ack: 0,
         };
         let writer = SecureWriter {
             shared,
@@ -315,10 +398,12 @@ impl SecureConnection {
             queue: Mutex::new(PriorityFrameQueue::new()),
             notify: Notify::new(),
             encryption_enabled: AtomicBool::new(false),
+            udp_media_datagrams_enabled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             bytes_sent: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
             in_flight_write_bytes: AtomicUsize::new(0),
+            fec_recovered_rx: AtomicU64::new(0),
         });
         let (control_tx, control_rx) = mpsc::unbounded_channel();
 
@@ -335,6 +420,10 @@ impl SecureConnection {
             recv_seq: 0,
             read_buf: Vec::new(),
             shared: Arc::clone(&shared),
+            udp_ack_writer: Some(udp_writer.clone()),
+            media_reassembler: MediaDatagramReassembler::new(),
+            last_media_ack: Instant::now(),
+            media_rx_since_ack: 0,
         };
         let writer = SecureWriter {
             shared,
@@ -447,6 +536,8 @@ async fn run_udp_writer_loop(
 ) {
     let mut send_cipher: Option<Aes256GcmCipher> = None;
     let mut send_seq: u64 = 0;
+    let mut media_frame_seq: u32 = 1;
+    let mut media_pkt_seq: u32 = 1;
 
     loop {
         while let Ok(cmd) = control_rx.try_recv() {
@@ -474,16 +565,85 @@ async fn run_udp_writer_loop(
             continue;
         };
 
-        let wire_bytes = if frame.encrypt {
-            if send_cipher.is_none() {
-                while let Ok(cmd) = control_rx.try_recv() {
-                    if let WriterControl::EnableEncryption(c) = cmd {
-                        send_cipher = Some(c);
-                        send_seq = 0;
-                        break;
-                    }
+        if frame.encrypt && send_cipher.is_none() {
+            while let Ok(cmd) = control_rx.try_recv() {
+                if let WriterControl::EnableEncryption(c) = cmd {
+                    send_cipher = Some(c);
+                    send_seq = 0;
+                    break;
                 }
             }
+        }
+
+        // Stage 4 Fast Path: zero-HoL encrypted UDP media datagrams + adaptive GF(256) RS-FEC
+        let use_media_dgram = frame.encrypt
+            && shared.udp_media_datagrams_enabled.load(Ordering::Acquire)
+            && matches!(frame.msg_type, MsgType::VideoFrame | MsgType::AudioFrame)
+            && !frame.payload.is_empty()
+            && frame.payload.len() <= MAX_DATA_SHARDS * MAX_MEDIA_SHARD_BYTES;
+
+        if use_media_dgram {
+            let Some(cipher) = &send_cipher else {
+                shared.closed.store(true, Ordering::SeqCst);
+                return;
+            };
+            let is_audio = frame.msg_type == MsgType::AudioFrame;
+            let is_key = !is_audio && serialized_video_frame_is_key(&frame.payload);
+            let data_shards_est = frame.payload.len().div_ceil(MAX_MEDIA_SHARD_BYTES);
+            let loss_rate = udp_writer.telemetry().loss_rate;
+            let parity = if is_audio {
+                usize::from(loss_rate >= 0.01)
+            } else {
+                recommended_fec_parity(data_shards_est, loss_rate, is_key)
+            };
+
+            if let Some((k, m, shards)) = fec_encode_frame(&frame.payload, parity) {
+                let mf_id = media_frame_seq;
+                media_frame_seq = media_frame_seq.wrapping_add(1).max(1);
+                let flags = u8::from(is_key) | (u8::from(is_audio) << 1);
+                let orig_len_be = (frame.payload.len() as u32).to_be_bytes();
+                let mut total_sent = 0u64;
+
+                for (shard_idx, shard) in shards.iter().enumerate() {
+                    let pkt_seq = media_pkt_seq;
+                    media_pkt_seq = media_pkt_seq.wrapping_add(1).max(1);
+                    let meta = pack_media_header_meta(
+                        frame.msg_type.code(),
+                        shard_idx as u8,
+                        k as u8,
+                    );
+                    let aad = build_media_shard_aad(
+                        frame.msg_type.code(),
+                        mf_id,
+                        pkt_seq,
+                        shard_idx as u8,
+                        k as u8,
+                    );
+                    let Ok(ct) = cipher.encrypt(MEDIA_NONCE_HIGH_BIT | pkt_seq as u64, &aad, shard)
+                    else {
+                        shared.closed.store(true, Ordering::SeqCst);
+                        return;
+                    };
+                    let mut body = Vec::with_capacity(MEDIA_DATAGRAM_META_SIZE + ct.len());
+                    body.push(m as u8);
+                    body.extend_from_slice(&orig_len_be);
+                    body.extend_from_slice(&ct);
+
+                    if udp_writer
+                        .send_media_datagram(flags, pkt_seq, mf_id, meta, &body)
+                        .is_err()
+                    {
+                        shared.closed.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    total_sent += (body.len() + 18) as u64;
+                }
+                shared.bytes_sent.fetch_add(total_sent, Ordering::Relaxed);
+                continue;
+            }
+        }
+
+        let wire_bytes = if frame.encrypt {
             let Some(cipher) = &send_cipher else {
                 shared.closed.store(true, Ordering::SeqCst);
                 return;
@@ -566,5 +726,76 @@ mod tests {
 
         c_tx.close();
         s_tx.close();
+    }
+
+    #[tokio::test]
+    async fn udp_secure_connection_zero_hol_fec_media_datagrams_alongside_reliable_control() {
+        use crate::reliable_udp::PreparedUdpSocket;
+        use nyan_wire::{serialize_video_frame, VideoCodecType, VideoFrameMsg};
+
+        let sock_a = PreparedUdpSocket::bind(false).unwrap();
+        let sock_b = PreparedUdpSocket::bind(false).unwrap();
+        let addr_a = SocketAddr::from(([127, 0, 0, 1], sock_a.local_addr().port()));
+        let addr_b = SocketAddr::from(([127, 0, 0, 1], sock_b.local_addr().port()));
+
+        let (ch_a, ch_b) = tokio::join!(
+            sock_a.punch_and_connect("fec-test-token-0123456789abcdef", vec![addr_b], Duration::from_secs(3)),
+            sock_b.punch_and_connect("fec-test-token-0123456789abcdef", vec![addr_a], Duration::from_secs(3)),
+        );
+
+        let (mut a_rx, a_tx) = SecureConnection::from_udp(ch_a.unwrap());
+        let (mut b_rx, b_tx) = SecureConnection::from_udp(ch_b.unwrap());
+
+        let keys = derive_session_keys(&[9u8; 32], &[3u8; 32], &[4u8; 32]).unwrap();
+        a_rx.enable_decryption(Aes256GcmCipher::new(&keys.s2c_key, &keys.s2c_salt).unwrap());
+        a_tx.enable_encryption(Aes256GcmCipher::new(&keys.c2s_key, &keys.c2s_salt).unwrap())
+            .unwrap();
+        b_rx.enable_decryption(Aes256GcmCipher::new(&keys.c2s_key, &keys.c2s_salt).unwrap());
+        b_tx.enable_encryption(Aes256GcmCipher::new(&keys.s2c_key, &keys.s2c_salt).unwrap())
+            .unwrap();
+
+        a_tx.enable_udp_media_datagrams(true);
+        b_tx.enable_udp_media_datagrams(true);
+
+        // Send a multi-shard encrypted VideoFrame (goes over PKT_MEDIA_DATAGRAM + RS-FEC)
+        // AND a reliable control Ping frame simultaneously!
+        let vf_payload = serialize_video_frame(&VideoFrameMsg {
+            frame_id: 77,
+            timestamp_ms: 1234,
+            codec: VideoCodecType::Hevc,
+            width: 1920,
+            height: 1080,
+            monitor_index: 0,
+            is_key_frame: true,
+            payload: (0..9000usize).map(|i| (i & 0xFF) as u8).collect(),
+        });
+        a_tx.send_frame(MsgType::VideoFrame, vf_payload.clone())
+            .unwrap();
+        a_tx.send_frame(MsgType::Ping, b"ctrl-ping".to_vec())
+            .unwrap();
+
+        let mut got_video = false;
+        let mut got_ping = false;
+        for _ in 0..2 {
+            let f = tokio::time::timeout(Duration::from_secs(3), b_rx.recv_frame())
+                .await
+                .unwrap()
+                .unwrap();
+            match f.msg_type {
+                MsgType::VideoFrame => {
+                    assert_eq!(f.payload, vf_payload);
+                    got_video = true;
+                }
+                MsgType::Ping => {
+                    assert_eq!(f.payload, b"ctrl-ping");
+                    got_ping = true;
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        assert!(got_video && got_ping);
+
+        a_tx.close();
+        b_tx.close();
     }
 }
