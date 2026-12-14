@@ -131,7 +131,18 @@ impl PriorityFrameQueue {
 
     /// Strict priority pop: Critical -> Audio -> Video -> Bulk.
     pub fn pop_next(&mut self) -> Option<QueuedFrame> {
-        for idx in 0..PacketPriority::COUNT {
+        self.pop_next_with_bulk_gate(true)
+    }
+
+    /// Strict priority pop with optional Bulk gating so background file transfers
+    /// never flood narrow 3–5 Mbps links while real-time video is actively streaming.
+    pub fn pop_next_with_bulk_gate(&mut self, allow_bulk: bool) -> Option<QueuedFrame> {
+        let limit = if allow_bulk {
+            PacketPriority::COUNT
+        } else {
+            PacketPriority::Bulk.index()
+        };
+        for idx in 0..limit {
             if let Some(frame) = self.tiers[idx].pop_front() {
                 self.tier_bytes[idx] = self.tier_bytes[idx].saturating_sub(frame.payload.len());
                 return Some(frame);

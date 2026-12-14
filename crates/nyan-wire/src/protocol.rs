@@ -293,11 +293,37 @@ pub const fn negotiate_video_codec(
     requested: VideoCodecType,
     auto_select: bool,
 ) -> VideoCodecType {
+    negotiate_video_codec_for_fps(host_encode_caps, client_decode_caps, requested, auto_select, 60)
+}
+
+/// Frame-rate-aware codec negotiation:
+/// - At high refresh rates (`target_fps >= 90`) under `auto_select`: prefers `HEVC > H.264 > AV1 > Tile-Delta`
+///   because HEVC hardware encoders reliably sustain 120+ FPS at 1080p/2K whereas mid-range AV1 HW encoders
+///   often top out around 48–60 FPS.
+/// - At `target_fps < 90` under `auto_select`: prefers `AV1 > HEVC > H.264 > Tile-Delta` for best compression.
+/// - When `auto_select` is false, explicit user codec choice is always honored if mutually supported.
+pub const fn negotiate_video_codec_for_fps(
+    host_encode_caps: u16,
+    client_decode_caps: u16,
+    requested: VideoCodecType,
+    auto_select: bool,
+    target_fps: u8,
+) -> VideoCodecType {
     let common = host_encode_caps & client_decode_caps;
     if !auto_select && (common & requested.cap_bit()) != 0 {
         return requested;
     }
-    if (common & CODEC_CAP_AV1) != 0 {
+    if target_fps >= 90 {
+        if (common & CODEC_CAP_HEVC) != 0 {
+            VideoCodecType::Hevc
+        } else if (common & CODEC_CAP_H264) != 0 {
+            VideoCodecType::H264
+        } else if (common & CODEC_CAP_AV1) != 0 {
+            VideoCodecType::Av1
+        } else {
+            VideoCodecType::TileDelta
+        }
+    } else if (common & CODEC_CAP_AV1) != 0 {
         VideoCodecType::Av1
     } else if (common & CODEC_CAP_HEVC) != 0 {
         VideoCodecType::Hevc
@@ -1333,6 +1359,28 @@ mod tests {
                 caps.decode_caps | CODEC_CAP_AV1,
                 VideoCodecType::H264,
                 true
+            ),
+            VideoCodecType::Av1
+        );
+        // At 90/120 FPS, auto negotiation prefers HEVC over AV1 to guarantee 120+ FPS HW throughput
+        assert_eq!(
+            negotiate_video_codec_for_fps(
+                caps.encode_caps,
+                caps.decode_caps | CODEC_CAP_AV1,
+                VideoCodecType::H264,
+                true,
+                120
+            ),
+            VideoCodecType::Hevc
+        );
+        // Explicit AV1 choice at 120 FPS is still respected when auto_select = false
+        assert_eq!(
+            negotiate_video_codec_for_fps(
+                caps.encode_caps,
+                caps.decode_caps | CODEC_CAP_AV1,
+                VideoCodecType::Av1,
+                false,
+                120
             ),
             VideoCodecType::Av1
         );

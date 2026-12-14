@@ -444,6 +444,8 @@ async fn run_tcp_writer_loop(
     let mut send_cipher: Option<Aes256GcmCipher> = None;
     let mut send_seq: u64 = 0;
     let mut last_sndbuf: usize = 64 * 1024;
+    let mut last_media_tx: Option<Instant> = None;
+    let mut last_bulk_tx: Option<Instant> = None;
 
     loop {
         // Apply pending control commands (without reordering ahead of queued plaintext frames).
@@ -470,11 +472,38 @@ async fn run_tcp_writer_loop(
             }
         }
 
-        let next = shared.queue.lock().pop_next();
+        // On narrow links (ABR reduced SO_SNDBUF <= 64 KB) while media is actively streaming,
+        // pace Bulk frames (FileTransfer/Clipboard) to prevent background uploads from filling
+        // relay/kernel buffers and inflating video latency.
+        let narrow_media_active = last_sndbuf <= 64 * 1024
+            && last_media_tx.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+        let bulk_pacing_interval = Duration::from_millis(200);
+        let bulk_wait = if narrow_media_active {
+            last_bulk_tx.and_then(|t| bulk_pacing_interval.checked_sub(t.elapsed()))
+        } else {
+            None
+        };
+        let allow_bulk = bulk_wait.is_none();
+
+        let (next, has_deferred_bulk) = {
+            let mut q = shared.queue.lock();
+            let frame = q.pop_next_with_bulk_gate(allow_bulk);
+            let deferred = frame.is_none() && !allow_bulk && q.bulk_queued_bytes() > 0;
+            (frame, deferred)
+        };
         let Some(frame) = next else {
             if shared.closed.load(Ordering::Relaxed) {
                 let _ = write_half.shutdown().await;
                 return;
+            }
+            if has_deferred_bulk {
+                if let Some(wait) = bulk_wait {
+                    tokio::select! {
+                        _ = shared.notify.notified() => {}
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                    continue;
+                }
             }
             shared.notify.notified().await;
             continue;
@@ -522,6 +551,11 @@ async fn run_tcp_writer_loop(
         if res.is_err() {
             shared.closed.store(true, Ordering::SeqCst);
             return;
+        }
+        if frame.priority == PacketPriority::Bulk {
+            last_bulk_tx = Some(Instant::now());
+        } else if matches!(frame.priority, PacketPriority::Video | PacketPriority::Audio) {
+            last_media_tx = Some(Instant::now());
         }
         shared
             .bytes_sent

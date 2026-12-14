@@ -140,6 +140,7 @@ pub struct AdaptiveBitrateController {
     congested_since_ms: i64,
     consecutive_skips: u32,
     has_feedback: bool,
+    ever_congested: bool,
 }
 
 impl AdaptiveBitrateController {
@@ -193,6 +194,7 @@ impl AdaptiveBitrateController {
             congested_since_ms: 0,
             consecutive_skips: 0,
             has_feedback: false,
+            ever_congested: false,
         }
     }
 
@@ -290,7 +292,9 @@ impl AdaptiveBitrateController {
         }
     }
 
-    fn preset_init_bitrate(
+    /// Uncapped visual quality sweet-spot bitrate for a preset/resolution/FPS tuple
+    /// (used as the reference denominator for dynamic quality_level calculation).
+    fn preset_sweet_spot_bitrate(
         quality: QualityPreset,
         width: u32,
         height: u32,
@@ -304,6 +308,25 @@ impl AdaptiveBitrateController {
         };
         let scaled = base * Self::resolution_factor(width, height) * Self::fps_factor(fps);
         (scaled as u32).clamp(MIN_VIDEO_BITRATE_BPS, 30_000_000)
+    }
+
+    /// Safe cold-start initial bitrate: capped to 2.2–6.0 Mbps so connecting with Ultra/High 120 FPS
+    /// on a 3–5 Mbps relay never floods the 1 MB relay socket buffer with a multi-second backlog,
+    /// while clean 10–30 Mbps links ramp rapidly via BBR-style clean startup probing.
+    fn preset_init_bitrate(
+        quality: QualityPreset,
+        width: u32,
+        height: u32,
+        fps: u8,
+    ) -> u32 {
+        let sweet = Self::preset_sweet_spot_bitrate(quality, width, height, fps);
+        let cold_start_cap = match quality {
+            QualityPreset::Smooth => 2_200_000,
+            QualityPreset::Balanced => 3_500_000,
+            QualityPreset::High => 5_000_000,
+            QualityPreset::Ultra => 6_000_000,
+        };
+        sweet.min(cold_start_cap).max(MIN_VIDEO_BITRATE_BPS)
     }
 
     pub fn preset_max_bitrate(&self) -> u32 {
@@ -548,6 +571,7 @@ impl AdaptiveBitrateController {
                 self.congested_since_ms = now_ms;
             }
             self.clean_since_ms = 0;
+            self.ever_congested = true;
         }
 
         // 1. Video bitrate control (rate-limited to avoid frame-by-frame jitter)
@@ -557,9 +581,33 @@ impl AdaptiveBitrateController {
         } else {
             MIN_VIDEO_BITRATE_BPS
         };
+        let clean_startup = !self.ever_congested && self.has_feedback && is_clean;
+        let sustained_clean =
+            self.clean_since_ms > 0 && now_ms - self.clean_since_ms >= 900;
         let severe_step_ms = if latency_first { 160 } else { 250 };
         let mild_step_ms = if latency_first { 240 } else { 350 };
-        let probe_step_ms = if latency_first { 650 } else { 500 };
+        let probe_step_ms = if clean_startup {
+            280
+        } else if sustained_clean {
+            if latency_first { 420 } else { 350 }
+        } else if latency_first {
+            550
+        } else {
+            450
+        };
+
+        // Verified-goodput drain floor: when draining a transient relay queue (local backlog is
+        // low and packet loss is negligible), step well below verified receiver goodput so the
+        // queue empties fast WITHOUT collapsing a 3 Mbps link down to 200 kbps!
+        let drain_floor = if self.recv_goodput_bps >= MIN_VIDEO_BITRATE_BPS
+            && backlog_ratio < 0.75
+            && self.loss_rate < 0.025
+        {
+            let ratio = if latency_first { 0.58 } else { 0.68 };
+            Some(((self.recv_goodput_bps as f64) * ratio) as u32)
+        } else {
+            None
+        };
 
         if severe_congestion && (self.last_bitrate_step_ms == 0 || since_last_step >= severe_step_ms) {
             let cut_factor = if latency_first { 0.62 } else { 0.72 };
@@ -567,6 +615,9 @@ impl AdaptiveBitrateController {
             if self.estimated_bandwidth_bps >= MIN_VIDEO_BITRATE_BPS {
                 let cap = ((self.estimated_bandwidth_bps as f64) * if latency_first { 0.72 } else { 0.80 }) as u32;
                 next = next.min(cap);
+            }
+            if let Some(floor) = drain_floor {
+                next = next.max(floor.min(self.target_video_bitrate_bps));
             }
             self.target_video_bitrate_bps = next.clamp(min_bps, max_bps);
             self.last_bitrate_step_ms = now_ms;
@@ -577,32 +628,47 @@ impl AdaptiveBitrateController {
                 let cap = ((self.estimated_bandwidth_bps as f64) * if latency_first { 0.85 } else { 0.90 }) as u32;
                 next = next.min(cap);
             }
-            self.target_video_bitrate_bps = next.clamp(min_bps, max_bps);
-            self.last_bitrate_step_ms = now_ms;
-        } else if is_clean && (self.last_bitrate_step_ms == 0 || since_last_step >= probe_step_ms) {
-            let sustained_clean =
-                self.clean_since_ms > 0 && now_ms - self.clean_since_ms >= 2_000;
-            let probe_pct = if sustained_clean {
-                if latency_first { 0.12 } else { 0.15 }
-            } else if latency_first {
-                0.06
-            } else {
-                0.08
-            };
-            let min_step = if sustained_clean { 80_000 } else { 40_000 };
-            let step_bps = ((self.target_video_bitrate_bps as f64 * probe_pct) as u32).max(min_step);
-            let mut next = self.target_video_bitrate_bps.saturating_add(step_bps);
-            if sustained_clean && self.recv_goodput_bps > next {
-                // Blend smoothly toward verified receiver goodput so sharpness recovers quickly after a brief blip
-                let blend = ((next as u64 * 70 + self.recv_goodput_bps as u64 * 30) / 100) as u32;
-                next = next.max(blend);
-            }
-            if self.udp_bwe_bps >= MIN_VIDEO_BITRATE_BPS {
-                let probe_ceiling = ((self.udp_bwe_bps as f64) * 1.30) as u32;
-                next = next.min(probe_ceiling.max(self.target_video_bitrate_bps + 30_000));
+            if let Some(floor) = drain_floor {
+                next = next.max(floor.min(self.target_video_bitrate_bps));
             }
             self.target_video_bitrate_bps = next.clamp(min_bps, max_bps);
             self.last_bitrate_step_ms = now_ms;
+        } else if is_clean {
+            if self.last_bitrate_step_ms == 0 {
+                // Anchor initial timestamp without prematurely bumping cold-start bitrate on frame #0
+                self.last_bitrate_step_ms = now_ms;
+            } else if since_last_step >= probe_step_ms {
+                let probe_pct = if clean_startup {
+                    0.35
+                } else if sustained_clean {
+                    if latency_first { 0.18 } else { 0.22 }
+                } else if latency_first {
+                    0.08
+                } else {
+                    0.10
+                };
+                let min_step = if clean_startup {
+                    250_000
+                } else if sustained_clean {
+                    120_000
+                } else {
+                    50_000
+                };
+                let step_bps =
+                    ((self.target_video_bitrate_bps as f64 * probe_pct) as u32).max(min_step);
+                let mut next = self.target_video_bitrate_bps.saturating_add(step_bps);
+                if (clean_startup || sustained_clean) && self.recv_goodput_bps > next {
+                    // Blend smoothly toward verified receiver goodput so sharpness recovers rapidly once clean
+                    let blend = ((next as u64 * 55 + self.recv_goodput_bps as u64 * 45) / 100) as u32;
+                    next = next.max(blend);
+                }
+                if self.udp_bwe_bps >= MIN_VIDEO_BITRATE_BPS {
+                    let probe_ceiling = ((self.udp_bwe_bps as f64) * 1.30) as u32;
+                    next = next.min(probe_ceiling.max(self.target_video_bitrate_bps + 30_000));
+                }
+                self.target_video_bitrate_bps = next.clamp(min_bps, max_bps);
+                self.last_bitrate_step_ms = now_ms;
+            }
         }
 
         // 2. Dynamic Quality Level (15..=100) + Codec-aware Multi-Tier Dynamic Resolution Scaling (DRS)
@@ -613,7 +679,7 @@ impl AdaptiveBitrateController {
             self.effective_quality = self.quality;
         } else {
             // Compute continuous dynamic quality score relative to codec-adjusted preset sweet spot
-            let ref_bps = (Self::preset_init_bitrate(
+            let ref_bps = (Self::preset_sweet_spot_bitrate(
                 self.quality,
                 self.source_width,
                 self.source_height,
@@ -1081,8 +1147,10 @@ mod tests {
         let mut d = abr.evaluate(now, 0);
         for i in 1..=600u64 {
             now += 8;
-            // ~28 Mbps steady stream across 80 ms RTT relay, with occasional 260 KB keyframe bursts
-            let frame_bytes = if i % 120 == 1 { 260_000 } else { 28_000 };
+            // Realistic keyframe burst proportional to current target bitrate (~90 ms of video, up to 260 KB at 25+ Mbps)
+            let p_bytes = (d.target_video_bitrate_bps as usize / 8 / 120).max(2_000);
+            let key_bytes = ((d.target_video_bitrate_bps as usize / 8) * 90 / 1000).clamp(24_000, 260_000);
+            let frame_bytes = if i % 120 == 1 { key_bytes } else { p_bytes };
             abr.on_frame_encoded(i, now, frame_bytes);
             if i % 24 == 0 {
                 let fb = NetworkFeedbackMsg {
@@ -1096,7 +1164,7 @@ mod tests {
                 };
                 abr.on_network_feedback(&fb, now);
             }
-            let burst_backlog = if i % 120 == 1 { 260_000 } else { 40_000 };
+            let burst_backlog = if i % 120 == 1 { key_bytes } else { 24_000 };
             d = abr.evaluate(now, burst_backlog);
         }
 
@@ -1118,5 +1186,49 @@ mod tests {
             d.recommended_tcp_sndbuf_bytes
         );
         assert!(!d.should_skip_encode);
+    }
+
+    #[test]
+    fn cold_start_ultra_120fps_on_3mbps_link_avoids_collapse_and_stays_playable() {
+        let mut abr = AdaptiveBitrateController::new(QualityPreset::Ultra, 120, 1920, 1080, true);
+        let init = abr.evaluate(1_000, 0);
+        assert!(
+            init.target_video_bitrate_bps <= 6_000_000,
+            "Ultra 120 FPS must cold-start <= 6 Mbps to avoid flooding 3–5 Mbps relays, got {}",
+            init.target_video_bitrate_bps
+        );
+
+        let mut now = 1_000i64;
+        abr.on_ping_rtt(30, now);
+        let mut d = init;
+        for i in 1..=300u64 {
+            now += 10;
+            abr.on_frame_encoded(i, now, (d.target_video_bitrate_bps as usize / 8 / 100).max(1_000));
+            if i % 20 == 0 {
+                // Transient relay queue spike on a real 3 Mbps link (delivered goodput stays ~2.8 Mbps)
+                let rtt = if i <= 120 { 130 } else { 32 };
+                let fb = NetworkFeedbackMsg {
+                    last_received_frame_id: i.saturating_sub(2),
+                    last_frame_timestamp_ms: now - rtt as i64,
+                    recv_bitrate_bps: 2_800_000,
+                    decoded_fps_x10: 900,
+                    rtt_ms: rtt,
+                    decode_time_ms: 3,
+                    flags: 0,
+                };
+                abr.on_network_feedback(&fb, now);
+            }
+            d = abr.evaluate(now, 8_000);
+        }
+        assert!(
+            d.target_video_bitrate_bps >= 1_700_000,
+            "3 Mbps link drain floor must prevent bitrate collapse below 1.7 Mbps, got {}",
+            d.target_video_bitrate_bps
+        );
+        assert!(
+            d.effective_fps >= 60,
+            "3 Mbps link should preserve >= 60 FPS after drain, got {}",
+            d.effective_fps
+        );
     }
 }
