@@ -202,6 +202,59 @@ pub const CODEC_CAP_FLAG_AUTO_SELECT: u8 = 0x01;
 pub const CODEC_CAP_FLAG_PREFER_444: u8 = 0x02;
 pub const CODEC_CAP_FLAG_ENABLE_HYBRID_STILL: u8 = 0x04;
 pub const CODEC_CAP_FLAG_ENABLE_UDP_FEC: u8 = 0x08;
+/// Dynamic quality adjustment mode encoded in bits 4..5 of `CodecCapabilitiesMsg.flags`:
+/// `0x00` = Balanced (default, backward compatible), `0x10` = LatencyFirst, `0x20` = Off (locked).
+pub const CODEC_CAP_FLAG_DQ_MASK: u8 = 0x30;
+pub const CODEC_CAP_FLAG_DQ_LATENCY_FIRST: u8 = 0x10;
+pub const CODEC_CAP_FLAG_DQ_OFF: u8 = 0x20;
+
+/// User-selectable dynamic quality regulation strategy under varying network conditions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum DynamicQualityMode {
+    /// Dynamically lowers bitrate, QP/JPEG quality, and resolution on congestion while preserving readability.
+    #[default]
+    Balanced = 0,
+    /// Aggressively lowers visual quality & resolution at early queuing delay to fiercely lock low latency and FPS.
+    LatencyFirst = 1,
+    /// Locks user-selected quality preset and 100% native resolution (disables dynamic resolution/quality degradation).
+    Off = 2,
+}
+
+impl DynamicQualityMode {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::LatencyFirst,
+            2 => Self::Off,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub const fn to_cap_flags(self) -> u8 {
+        match self {
+            Self::Balanced => 0,
+            Self::LatencyFirst => CODEC_CAP_FLAG_DQ_LATENCY_FIRST,
+            Self::Off => CODEC_CAP_FLAG_DQ_OFF,
+        }
+    }
+
+    pub const fn from_cap_flags(flags: u8) -> Self {
+        match flags & CODEC_CAP_FLAG_DQ_MASK {
+            CODEC_CAP_FLAG_DQ_LATENCY_FIRST => Self::LatencyFirst,
+            CODEC_CAP_FLAG_DQ_OFF => Self::Off,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Balanced => "均衡自适应",
+            Self::LatencyFirst => "低延时优先",
+            Self::Off => "关闭 (锁定原画)",
+        }
+    }
+}
 
 /// Optional codec & transport capability exchange (`MsgType::CodecCapabilities = 0x0108`, 12 bytes LE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1291,6 +1344,20 @@ mod tests {
         assert_eq!(
             negotiate_video_codec(caps.encode_caps, caps.decode_caps, VideoCodecType::Av1, false),
             VideoCodecType::Hevc
+        );
+        // DynamicQualityMode wire flags (default 0 -> Balanced, backward compatible)
+        assert_eq!(DynamicQualityMode::from_cap_flags(0), DynamicQualityMode::Balanced);
+        assert_eq!(
+            DynamicQualityMode::from_cap_flags(
+                CODEC_CAP_FLAG_AUTO_SELECT | DynamicQualityMode::LatencyFirst.to_cap_flags()
+            ),
+            DynamicQualityMode::LatencyFirst
+        );
+        assert_eq!(
+            DynamicQualityMode::from_cap_flags(
+                CODEC_CAP_FLAG_AUTO_SELECT | DynamicQualityMode::Off.to_cap_flags()
+            ),
+            DynamicQualityMode::Off
         );
     }
 }

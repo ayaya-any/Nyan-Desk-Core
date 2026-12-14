@@ -76,8 +76,10 @@ pub trait VideoEncoder: Send {
         -> Option<EncodedVideoPacket>;
     /// Sets absolute target bitrate in bits per second (supports down to 150 kbps for low bandwidth).
     fn set_target_bitrate_bps(&mut self, _bps: u32) {}
-    /// Sets dynamic resolution scale (`0.50..=1.0`) to preserve FPS & latency under low bandwidth.
+    /// Sets dynamic resolution scale (`0.375..=1.0`) to preserve FPS & latency under low bandwidth.
     fn set_render_scale(&mut self, _scale: f32) {}
+    /// Sets dynamic visual quality level (`15..=100`): lower values trade sharpness/QP for lower latency & stable FPS.
+    fn set_dynamic_quality(&mut self, _quality_level: u8) {}
     /// Emits a crisp full-resolution refresh after low-Q / downscaled motion settles idle, if supported.
     fn encode_progressive_refresh(&mut self, _frame: &CapturedFrame) -> Option<EncodedVideoPacket> {
         None
@@ -268,7 +270,7 @@ pub fn video_payload_contains_keyframe(codec: VideoCodecType, payload: &[u8]) ->
 
 /// Computes even, macroblock-friendly scaled dimensions for Dynamic Resolution Scaling (DRS).
 pub fn scaled_dimensions(src_w: u32, src_h: u32, scale: f32) -> (u32, u32) {
-    let s = scale.clamp(0.45, 1.0);
+    let s = scale.clamp(0.35, 1.0);
     if (s - 1.0).abs() < 0.02 {
         return ((src_w & !1).max(64), (src_h & !1).max(64));
     }

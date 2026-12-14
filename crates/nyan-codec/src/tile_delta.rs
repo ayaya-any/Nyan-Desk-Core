@@ -172,6 +172,7 @@ pub struct TileDeltaEncoder {
     quality: QualityPreset,
     target_bitrate_bps: u32,
     render_scale: f32,
+    dynamic_quality_level: u8,
     prev_bgra: Vec<u8>,
     has_prev: bool,
     last_encoded_degraded: bool,
@@ -194,6 +195,7 @@ impl TileDeltaEncoder {
             quality: QualityPreset::Balanced,
             target_bitrate_bps: 3_000_000,
             render_scale: 1.0,
+            dynamic_quality_level: 100,
             prev_bgra: Vec::new(),
             has_prev: false,
             last_encoded_degraded: false,
@@ -217,13 +219,18 @@ impl TileDeltaEncoder {
             1.0
         };
         let q = (base_q * scale_factor as f32).round() as i32;
-        // Under heavy full-screen motion on narrow links, allow Q down to 22 to keep FPS smooth
-        let min_q = if dirty_ratio > 0.45 && self.target_bitrate_bps < 1_000_000 {
+        // Apply dynamic quality ceiling from ABR controller so weak links compress aggressively
+        let dq_cap = ((self.dynamic_quality_level as f32) * 0.92).round() as i32;
+        let capped_q = q.min(dq_cap.clamp(20, 95));
+        // Under heavy full-screen motion on narrow links, allow Q down to 18 to keep FPS smooth
+        let min_q = if self.dynamic_quality_level <= 40 {
+            18
+        } else if dirty_ratio > 0.45 && self.target_bitrate_bps < 1_000_000 {
             22
         } else {
             28
         };
-        q.clamp(min_q, 95) as u8
+        capped_q.clamp(min_q, 95) as u8
     }
 
     fn encode_internal(
@@ -503,7 +510,11 @@ impl VideoEncoder for TileDeltaEncoder {
     }
 
     fn set_render_scale(&mut self, scale: f32) {
-        self.render_scale = scale.clamp(0.5, 1.0);
+        self.render_scale = scale.clamp(0.375, 1.0);
+    }
+
+    fn set_dynamic_quality(&mut self, quality_level: u8) {
+        self.dynamic_quality_level = quality_level.clamp(15, 100);
     }
 
     fn needs_progressive_refresh(&self) -> bool {
