@@ -1,0 +1,18 @@
+[package]
+name = "nyan-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Low-bandwidth adaptive transport, 4-tier QoS scheduler, delay-aware ReliableUDP, SecureConnection, and FileTransfer for Nyan-Desk"
+
+[dependencies]
+nyan-wire.workspace = true
+nyan-crypto.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+ring.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

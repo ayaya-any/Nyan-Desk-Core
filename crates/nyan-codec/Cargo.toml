@@ -1,0 +1,18 @@
+[package]
+name = "nyan-codec"
+version.workspace = true
+edition.workspace = true
+description = "Shared low-bandwidth video/audio codecs (TileDelta 2D-merge+DRS, SIMD BGRA/NV12, IMA-ADPCM, bundled libopus) for Nyan-Desk"
+
+[features]
+default = ["opus"]
+opus = []
+
+[dependencies]
+flate2.workspace = true
+image.workspace = true
+nyan-wire.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+cc.workspace = true

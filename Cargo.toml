@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nyan-wire",
+    "crates/nyan-crypto",
+    "crates/nyan-codec",
+    "crates/nyan-transport",
+    "crates/nyan-android-ffi",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+authors = ["Nyan-Desk Contributors"]
+
+[workspace.dependencies]
+nyan-wire = { path = "crates/nyan-wire" }
+nyan-crypto = { path = "crates/nyan-crypto" }
+nyan-codec = { path = "crates/nyan-codec", default-features = false }
+nyan-transport = { path = "crates/nyan-transport" }
+
+bytes = "1.11"
+cc = "1.11"
+flate2 = "1.1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+jni-sys = "0.4"
+parking_lot = "0.12"
+ring = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+socket2 = "0.6"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["full"] }
+tracing = "0.1"

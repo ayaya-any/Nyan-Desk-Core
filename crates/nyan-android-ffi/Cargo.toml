@@ -1,0 +1,17 @@
+[package]
+name = "nyan-android-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "C-ABI & JNI bridge exposing Nyan-Desk-Core (wire, crypto, codec, QoS/ABR) to Android Kotlin"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nyan-wire.workspace = true
+nyan-crypto.workspace = true
+nyan-codec.workspace = true
+nyan-transport.workspace = true
+jni-sys.workspace = true

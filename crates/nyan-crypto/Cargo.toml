@@ -1,0 +1,9 @@
+[package]
+name = "nyan-crypto"
+version.workspace = true
+edition.workspace = true
+description = "Shared cryptographic primitives (ECDH-P256, ECDSA-P256 TOFU, PBKDF2, HKDF, AES-256-GCM) wire-compatible across Windows, Android, and Linux"
+
+[dependencies]
+ring.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "nyan-wire"
+version.workspace = true
+edition.workspace = true
+description = "Shared NyanWire v2 binary protocol, signaling JSON, relay handshake, and LAN discovery types for Nyan-Desk"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
