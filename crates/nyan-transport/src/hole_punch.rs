@@ -364,13 +364,16 @@ fn build_standard_targets(plan: &PunchPlan, socket_is_v6: bool) -> Vec<SocketAdd
         }
     }
 
-    // Add LAN/local targets (for Dual Symmetric, put LAN targets AFTER public predicted ports
-    // only if there's a public port, unless we are on the same LAN where local wins fast —
-    // wait: if both are truly remote Dual Symmetric, sending to unreachable RFC1918 peer LAN IP
-    // would burn a Symmetric NAT port slot! So skip peer LAN targets ONLY when both are Symmetric
-    // and we have a public target; otherwise keep LAN targets high priority!).
-    if !(both_symmetric && plan.peer_public_udp_addr.is_some()) {
-        for &loc in &plan.peer_local_udp_addrs {
+    // Add LAN/local targets: for Dual Symmetric with a public IPv4 target, skip unreachable
+    // RFC1918/link-local peer LAN targets so they don't burn Symmetric NAT port slots,
+    // BUT ALWAYS preserve Global Unicast IPv6 (2000::/3) targets so Ipv6First works even
+    // when the signaling server is IPv4-only!
+    for &loc in &plan.peer_local_udp_addrs {
+        let is_global_v6 = matches!(
+            loc.ip(),
+            std::net::IpAddr::V6(v6) if (v6.segments()[0] & 0xe000) == 0x2000
+        );
+        if !(both_symmetric && plan.peer_public_udp_addr.is_some()) || is_global_v6 {
             if !raw.contains(&loc) {
                 raw.push(loc);
             }

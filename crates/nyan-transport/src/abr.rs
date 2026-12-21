@@ -401,7 +401,10 @@ impl AdaptiveBitrateController {
             self.record_rtt(fb.rtt_ms as u32, now_ms);
         }
 
-        // Prune all sent frames <= last_received_frame_id
+        // Track whether the client actually advanced to a newer frame before updating last_acked_frame_id.
+        // Clients emit periodic 200ms NetworkFeedback even while the desktop is completely idle;
+        // reusing a stale frame's timestamp would inflate loop_delay up to 10s and trigger false congestion!
+        let is_new_frame_ack = fb.last_received_frame_id > self.last_acked_frame_id;
         if fb.last_received_frame_id >= self.last_acked_frame_id {
             self.last_acked_frame_id = fb.last_received_frame_id;
             while let Some(front) = self.sent_frames.front() {
@@ -415,8 +418,8 @@ impl AdaptiveBitrateController {
             self.in_flight_frames = self.sent_frames.len();
         }
 
-        // Clock-skew-free frame round-trip delay using sender's echoed timestamp.
-        if fb.last_frame_timestamp_ms > 0 && now_ms >= fb.last_frame_timestamp_ms {
+        // Clock-skew-free frame round-trip delay using sender's echoed timestamp (ONLY on new frames).
+        if is_new_frame_ack && fb.last_frame_timestamp_ms > 0 && now_ms >= fb.last_frame_timestamp_ms {
             let loop_delay = (now_ms - fb.last_frame_timestamp_ms).min(10_000) as u32;
             self.frame_delay_samples.push_back((now_ms, loop_delay));
             while let Some(&(ts, _)) = self.frame_delay_samples.front() {
@@ -433,6 +436,9 @@ impl AdaptiveBitrateController {
                 .min()
                 .unwrap_or(loop_delay);
             self.owd_queuing_ms = loop_delay.saturating_sub(min_loop);
+        } else if !is_new_frame_ack && self.in_flight_frames == 0 {
+            // Desktop idle and all sent frames are already ACKed -> decay any residual queuing delay.
+            self.owd_queuing_ms /= 2;
         }
 
         // Receiver-measured goodput (bytes actually received over last telemetry window).
@@ -1230,5 +1236,60 @@ mod tests {
             "3 Mbps link should preserve >= 60 FPS after drain, got {}",
             d.effective_fps
         );
+    }
+
+    #[test]
+    fn idle_desktop_repeated_feedback_does_not_trigger_congestion() {
+        let mut abr = AdaptiveBitrateController::new(QualityPreset::High, 60, 1920, 1080, true);
+        let mut now = 1_000i64;
+        abr.on_ping_rtt(20, now);
+        abr.on_frame_encoded(1, now, 8_000);
+        now += 25;
+        abr.on_network_feedback(
+            &NetworkFeedbackMsg {
+                last_received_frame_id: 1,
+                last_frame_timestamp_ms: 1_000,
+                recv_bitrate_bps: 8_000_000,
+                decoded_fps_x10: 600,
+                rtt_ms: 20,
+                decode_time_ms: 3,
+                flags: 0,
+            },
+            now,
+        );
+        let baseline = abr.evaluate(now, 0);
+        assert!(baseline.allow_still_frame);
+
+        // Simulate 2 seconds of idle desktop where client resends same frame_id=1 every 200ms
+        for _ in 0..10 {
+            now += 200;
+            abr.on_network_feedback(
+                &NetworkFeedbackMsg {
+                    last_received_frame_id: 1,
+                    last_frame_timestamp_ms: 1_000,
+                    recv_bitrate_bps: 20_000,
+                    decoded_fps_x10: 0,
+                    rtt_ms: 20,
+                    decode_time_ms: 0,
+                    flags: 0,
+                },
+                now,
+            );
+            let d = abr.evaluate(now, 0);
+            assert!(
+                d.allow_still_frame,
+                "Idle desktop must NOT block StillFrame after repeated stale feedback"
+            );
+            assert_ne!(
+                d.network_grade,
+                NetworkQualityGrade::Critical,
+                "Idle desktop must NOT degrade to Critical"
+            );
+            assert!(
+                d.render_scale >= 0.95,
+                "Idle desktop must NOT trigger DRS downscaling, got {}",
+                d.render_scale
+            );
+        }
     }
 }

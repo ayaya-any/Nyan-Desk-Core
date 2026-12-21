@@ -636,6 +636,44 @@ pub fn bgra_to_ayuv(
     }
 }
 
+/// Scales BGRA (`src_w x src_h`) to `(dst_w x dst_h)` and converts into packed 4:4:4 AYUV
+/// (`[V, U, Y, A=255]`, `MFVideoFormat_AYUV`) for DRS CPU-path HEVC 4:4:4 encoding.
+#[allow(clippy::too_many_arguments)]
+pub fn bgra_to_ayuv_scaled(
+    bgra: &[u8],
+    bgra_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    ayuv_out: &mut [u8],
+    ayuv_stride: usize,
+) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    for dy in 0..dst_h {
+        let sy = ((dy * src_h) / dst_h).min(src_h - 1);
+        let src_row = &bgra[sy * bgra_stride..sy * bgra_stride + src_w * 4];
+        let dst = &mut ayuv_out[dy * ayuv_stride..dy * ayuv_stride + dst_w * 4];
+        for dx in 0..dst_w {
+            let sx = ((dx * src_w) / dst_w).min(src_w - 1);
+            let sp = sx * 4;
+            let dp = dx * 4;
+            let b = src_row[sp] as i32;
+            let g = src_row[sp + 1] as i32;
+            let r = src_row[sp + 2] as i32;
+            let yy = clamp_u8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+            let uu = clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+            let vv = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+            dst[dp] = vv;
+            dst[dp + 1] = uu;
+            dst[dp + 2] = yy;
+            dst[dp + 3] = 255;
+        }
+    }
+}
+
 /// Converts packed 4:4:4 AYUV (`[V, U, Y, A]`, `MFVideoFormat_AYUV`) back to 32-bit BGRA.
 pub fn ayuv_to_bgra(
     ayuv: &[u8],
@@ -740,5 +778,43 @@ mod tests {
         downscale_bgra(&bgra, sw * 4, sw, sh, dw, dh, &mut scaled);
         assert_eq!(scaled.len(), dw * dh * 4);
         assert_eq!(scaled[3], 255);
+    }
+
+    #[test]
+    fn bgra_to_ayuv_scaled_scales_full_frame_instead_of_cropping() {
+        let (sw, sh) = (16usize, 8usize);
+        let (dw, dh) = (8usize, 4usize);
+        let mut bgra = vec![0u8; sw * sh * 4];
+        // Left half dark blue, right half bright green
+        for y in 0..sh {
+            for x in 0..sw {
+                let p = (y * sw + x) * 4;
+                if x < sw / 2 {
+                    bgra[p] = 200;
+                    bgra[p + 1] = 20;
+                    bgra[p + 2] = 20;
+                    bgra[p + 3] = 255;
+                } else {
+                    bgra[p] = 20;
+                    bgra[p + 1] = 220;
+                    bgra[p + 2] = 20;
+                    bgra[p + 3] = 255;
+                }
+            }
+        }
+        let mut ayuv = vec![0u8; dw * dh * 4];
+        bgra_to_ayuv_scaled(&bgra, sw * 4, sw, sh, dw, dh, &mut ayuv, dw * 4);
+        let mut restored = vec![0u8; dw * dh * 4];
+        ayuv_to_bgra(&ayuv, dw * 4, dw, dh, &mut restored, dw * 4);
+
+        // Rightmost pixel of scaled frame must reflect the right half (green > 180), not cropped blue!
+        let right_px = (0 * dw + (dw - 1)) * 4;
+        assert!(
+            restored[right_px + 1] > 180 && restored[right_px] < 60,
+            "Scaled AYUV right half should be green, got BGR=({},{},{})",
+            restored[right_px],
+            restored[right_px + 1],
+            restored[right_px + 2]
+        );
     }
 }

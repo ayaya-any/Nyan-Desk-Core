@@ -57,6 +57,7 @@ struct OutgoingTransfer {
     file_size: i64,
     offset: i64,
     accepted: bool,
+    awaiting_ack: bool,
     hasher: Context,
 }
 
@@ -269,8 +270,10 @@ impl FileTransferManager {
         let id = self.next_transfer_id;
         self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
 
-        let remote_path = if remote_dir.is_empty() {
-            file_name.clone()
+        // Leave remote_path empty when uploading to virtual drive root so the host stores
+        // the file in default_receive_dir (Desktop) instead of host CWD (matches Android).
+        let remote_path = if remote_dir.trim().is_empty() {
+            String::new()
         } else {
             PathBuf::from(remote_dir)
                 .join(&file_name)
@@ -301,6 +304,7 @@ impl FileTransferManager {
                 file_size,
                 offset: 0,
                 accepted: false,
+                awaiting_ack: false,
                 hasher: Context::new(&SHA256),
             },
         );
@@ -333,11 +337,11 @@ impl FileTransferManager {
         if let Some(parent) = local_save_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let temp_path = PathBuf::from(format!("{}.nyanpart", local_save_path.display()));
-        let file = File::create(&temp_path).map_err(|e| format!("创建临时文件失败: {e}"))?;
-
         let id = self.next_transfer_id;
         self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+
+        let temp_path = PathBuf::from(format!("{}.{id}.nyanpart", local_save_path.display()));
+        let file = File::create(&temp_path).map_err(|e| format!("创建临时文件失败: {e}"))?;
 
         let offer = FileTransferOfferMsg {
             transfer_id: id,
@@ -456,6 +460,7 @@ impl FileTransferManager {
                             file_size: size,
                             offset: 0,
                             accepted: true,
+                            awaiting_ack: false,
                             hasher: Context::new(&SHA256),
                         },
                     );
@@ -511,7 +516,7 @@ impl FileTransferManager {
             if let Some(parent) = target.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let temp_path = PathBuf::from(format!("{}.nyanpart", target.display()));
+            let temp_path = PathBuf::from(format!("{}.{}.nyanpart", target.display(), offer.transfer_id));
             match File::create(&temp_path) {
                 Ok(file) => {
                     let accept = FileTransferAcceptMsg {
@@ -637,65 +642,123 @@ impl FileTransferManager {
         });
     }
 
+    pub fn reject_list_request(&self, payload: &[u8], reason: &str, writer: &SecureWriter) {
+        let Ok((req_id, path)) = deserialize_file_list_request(payload) else {
+            return;
+        };
+        let resp = FileListResponseMsg {
+            request_id: req_id,
+            ok: false,
+            current_path: path,
+            parent_path: String::new(),
+            error: reason.to_string(),
+            entries: Vec::new(),
+        };
+        let _ = writer.send_frame(MsgType::FileListResponse, serialize_file_list_response(&resp));
+    }
+
+    pub fn reject_mkdir_request(&self, payload: &[u8], reason: &str, writer: &SecureWriter) {
+        let Ok((req_id, _, _)) = deserialize_file_mkdir_request(payload) else {
+            return;
+        };
+        let _ = writer.send_frame(
+            MsgType::FileMkdirResponse,
+            serialize_file_mkdir_response(req_id, false, reason),
+        );
+    }
+
+    pub fn reject_offer(&self, payload: &[u8], reason: &str, writer: &SecureWriter) {
+        let Ok(offer) = deserialize_file_transfer_offer(payload) else {
+            return;
+        };
+        let reject = FileTransferAcceptMsg {
+            transfer_id: offer.transfer_id,
+            accepted: false,
+            resolved_path: String::new(),
+            file_size: 0,
+            error: reason.to_string(),
+        };
+        let _ = writer.send_frame(
+            MsgType::FileTransferAccept,
+            serialize_file_transfer_accept(&reject),
+        );
+    }
+
     pub fn handle_complete(&mut self, payload: &[u8], writer: &SecureWriter) {
         let Ok(msg) = deserialize_file_transfer_complete(payload) else {
             return;
         };
-        let Some(mut inc) = self.incoming.remove(&msg.transfer_id) else {
-            return;
-        };
-        let _ = inc.file.flush();
-        drop(inc.file);
+        if let Some(mut inc) = self.incoming.remove(&msg.transfer_id) {
+            let _ = inc.file.flush();
+            drop(inc.file);
 
-        let digest = inc.hasher.finish();
-        let digest_ok = msg.ok && (msg.sha256.is_empty() || digest.as_ref() == msg.sha256.as_slice());
+            let digest = inc.hasher.finish();
+            let digest_ok =
+                msg.ok && (msg.sha256.is_empty() || digest.as_ref() == msg.sha256.as_slice());
 
-        let (ok, error) = if !digest_ok {
-            let _ = fs::remove_file(&inc.temp_path);
-            let err = if !msg.error.is_empty() {
-                msg.error
+            let (ok, error) = if !digest_ok {
+                let _ = fs::remove_file(&inc.temp_path);
+                let err = if !msg.error.is_empty() {
+                    msg.error
+                } else {
+                    "SHA-256 校验不匹配".to_string()
+                };
+                (false, err)
             } else {
-                "SHA-256 校验不匹配".to_string()
-            };
-            (false, err)
-        } else {
-            if inc.final_path.exists() {
-                let _ = fs::remove_file(&inc.final_path);
-            }
-            match fs::rename(&inc.temp_path, &inc.final_path) {
-                Ok(()) => (true, String::new()),
-                Err(e) => {
-                    let _ = fs::remove_file(&inc.temp_path);
-                    (false, format!("保存文件失败: {e}"))
+                if inc.final_path.exists() {
+                    let _ = fs::remove_file(&inc.final_path);
                 }
-            }
-        };
+                match fs::rename(&inc.temp_path, &inc.final_path) {
+                    Ok(()) => (true, String::new()),
+                    Err(e) => {
+                        let _ = fs::remove_file(&inc.temp_path);
+                        (false, format!("保存文件失败: {e}"))
+                    }
+                }
+            };
 
-        // Acknowledge verification & disk commit back to sender (required by Android uploader and
-        // harmless for Rust senders since `self.incoming.remove` prevents any echo loop).
-        let ack = FileTransferCompleteMsg {
-            transfer_id: inc.transfer_id,
-            ok,
-            sha256: Vec::new(),
-            error: error.clone(),
-        };
-        let _ = writer.send_frame(
-            MsgType::FileTransferComplete,
-            serialize_file_transfer_complete(&ack),
-        );
+            // Acknowledge verification & disk commit back to sender.
+            let ack = FileTransferCompleteMsg {
+                transfer_id: inc.transfer_id,
+                ok,
+                sha256: Vec::new(),
+                error: error.clone(),
+            };
+            let _ = writer.send_frame(
+                MsgType::FileTransferComplete,
+                serialize_file_transfer_complete(&ack),
+            );
 
-        self.progress_updates.push(TransferProgress {
-            transfer_id: inc.transfer_id,
-            direction: inc.direction,
-            file_name: inc.file_name,
-            local_path: inc.final_path.to_string_lossy().into_owned(),
-            remote_path: inc.remote_path,
-            bytes_done: inc.bytes_received,
-            total_bytes: inc.expected_size,
-            finished: true,
-            ok,
-            error,
-        });
+            self.progress_updates.push(TransferProgress {
+                transfer_id: inc.transfer_id,
+                direction: inc.direction,
+                file_name: inc.file_name,
+                local_path: inc.final_path.to_string_lossy().into_owned(),
+                remote_path: inc.remote_path,
+                bytes_done: inc.bytes_received,
+                total_bytes: inc.expected_size,
+                finished: true,
+                ok,
+                error,
+            });
+            return;
+        }
+
+        // Confirmation ACK from receiver for an outgoing upload that finished streaming EOF.
+        if let Some(out) = self.outgoing.remove(&msg.transfer_id) {
+            self.progress_updates.push(TransferProgress {
+                transfer_id: out.transfer_id,
+                direction: out.direction,
+                file_name: out.file_name,
+                local_path: out.local_path.to_string_lossy().into_owned(),
+                remote_path: out.remote_path,
+                bytes_done: out.offset,
+                total_bytes: out.file_size,
+                finished: true,
+                ok: msg.ok,
+                error: msg.error,
+            });
+        }
     }
 
     pub fn handle_cancel(&mut self, payload: &[u8]) {
@@ -755,7 +818,7 @@ impl FileTransferManager {
             let Some(out) = self.outgoing.get_mut(&id) else {
                 continue;
             };
-            if !out.accepted {
+            if !out.accepted || out.awaiting_ack {
                 continue;
             }
             let Some(file) = out.file.as_mut() else {
@@ -804,16 +867,42 @@ impl FileTransferManager {
         }
 
         for (id, ok, err) in completed {
-            if let Some(out) = self.outgoing.remove(&id) {
-                let sha = if ok {
-                    out.hasher.finish().as_ref().to_vec()
-                } else {
-                    Vec::new()
-                };
+            if ok {
+                if let Some(out) = self.outgoing.get_mut(&id) {
+                    out.file = None;
+                    out.awaiting_ack = true;
+                    let hasher = std::mem::replace(&mut out.hasher, Context::new(&SHA256));
+                    let sha = hasher.finish().as_ref().to_vec();
+                    let complete = FileTransferCompleteMsg {
+                        transfer_id: id,
+                        ok: true,
+                        sha256: sha,
+                        error: String::new(),
+                    };
+                    let _ = writer.send_frame(
+                        MsgType::FileTransferComplete,
+                        serialize_file_transfer_complete(&complete),
+                    );
+                    // Wait for receiver's FileTransferComplete confirmation ACK before marking
+                    // finished=true so disk rename / SHA-256 failures are reported accurately!
+                    self.progress_updates.push(TransferProgress {
+                        transfer_id: id,
+                        direction: out.direction.clone(),
+                        file_name: out.file_name.clone(),
+                        local_path: out.local_path.to_string_lossy().into_owned(),
+                        remote_path: out.remote_path.clone(),
+                        bytes_done: out.offset,
+                        total_bytes: out.file_size,
+                        finished: false,
+                        ok: true,
+                        error: String::new(),
+                    });
+                }
+            } else if let Some(out) = self.outgoing.remove(&id) {
                 let complete = FileTransferCompleteMsg {
                     transfer_id: id,
-                    ok,
-                    sha256: sha,
+                    ok: false,
+                    sha256: Vec::new(),
                     error: err.clone(),
                 };
                 let _ = writer.send_frame(
@@ -829,13 +918,13 @@ impl FileTransferManager {
                     bytes_done: out.offset,
                     total_bytes: out.file_size,
                     finished: true,
-                    ok,
+                    ok: false,
                     error: err,
                 });
             }
         }
 
-        !self.outgoing.is_empty()
+        self.outgoing.values().any(|o| !o.awaiting_ack)
     }
 }
 
@@ -913,8 +1002,61 @@ mod tests {
 
         assert!(server_done);
         assert!(client_got_complete_ack, "Sender must receive receiver FileTransferComplete confirmation ACK");
+        let client_updates = client_ft.take_progress_updates();
+        assert!(
+            client_updates.iter().any(|p| p.finished && p.ok),
+            "Client must emit finished=true ok=true after receiving receiver ACK"
+        );
         let received_bytes = fs::read(dst_dir.join("sample.bin")).unwrap();
         assert_eq!(received_bytes, content);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn upload_to_empty_remote_dir_saves_to_default_receive_dir() {
+        let tmp = std::env::temp_dir().join(format!("nyan_ft_root_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let src_file = tmp.join("root_upload.txt");
+        let default_dir = tmp.join("desktop");
+        fs::create_dir_all(&default_dir).unwrap();
+        fs::write(&src_file, b"hello desktop").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c_res, s_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (s_stream, _) = s_res.unwrap();
+        let (mut c_rx, c_tx) = SecureConnection::from_tcp(c_res.unwrap()).unwrap();
+        let (mut s_rx, s_tx) = SecureConnection::from_tcp(s_stream).unwrap();
+
+        let mut client_ft = FileTransferManager::new();
+        let mut server_ft = FileTransferManager::new();
+        client_ft.start_upload(&src_file, "", &c_tx).unwrap();
+
+        let mut done = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done && tokio::time::Instant::now() < deadline {
+            client_ft.pump_outgoing(&c_tx);
+            tokio::select! {
+                Ok(f) = s_rx.recv_frame() => match f.msg_type {
+                    MsgType::FileTransferOffer => server_ft.handle_offer(&f.payload, &default_dir, &s_tx),
+                    MsgType::FileTransferChunk => server_ft.handle_chunk(&f.payload, &s_tx),
+                    MsgType::FileTransferComplete => server_ft.handle_complete(&f.payload, &s_tx),
+                    _ => {}
+                },
+                Ok(f) = c_rx.recv_frame() => match f.msg_type {
+                    MsgType::FileTransferAccept => client_ft.handle_accept(&f.payload),
+                    MsgType::FileTransferComplete => {
+                        client_ft.handle_complete(&f.payload, &c_tx);
+                        done = true;
+                    }
+                    _ => {}
+                },
+                _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
+        }
+        assert!(done);
+        assert_eq!(fs::read(default_dir.join("root_upload.txt")).unwrap(), b"hello desktop");
         let _ = fs::remove_dir_all(&tmp);
     }
 

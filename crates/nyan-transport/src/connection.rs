@@ -405,18 +405,20 @@ impl SecureWriter {
         }
     }
 
-    /// Media & control queued bytes (`Critical + Audio + Video` + transport pending), excluding `Bulk`.
+    /// Media & control queued bytes (`Critical + Audio + Video` + UDP media queue), excluding `Bulk`.
     pub fn media_backlog_bytes(&self) -> usize {
         let q_media = self.shared.queue.lock().media_backlog_bytes();
-        let udp_pending = self
+        let udp_media_pending = self
             .shared
             .udp_writer
             .read()
             .as_ref()
-            .map(|u| u.pending_bytes())
+            .map(|u| u.media_pending_bytes())
             .unwrap_or(0);
         let in_flight = self.shared.in_flight_write_bytes.load(Ordering::Relaxed);
-        q_media.saturating_add(udp_pending).saturating_add(in_flight)
+        q_media
+            .saturating_add(udp_media_pending)
+            .saturating_add(in_flight)
     }
 
     pub fn bulk_queued_bytes(&self) -> usize {
@@ -437,6 +439,13 @@ impl SecureWriter {
             .read()
             .as_ref()
             .map(|u| u.telemetry())
+    }
+
+    /// Graceful close that allows any already-queued `Critical` frames (such as `MsgType::Disconnect`)
+    /// to flush through the writer task before tearing down the underlying socket.
+    pub fn close_graceful(&self) {
+        let _ = self.control_tx.send(WriterControl::Shutdown);
+        self.shared.notify.notify_waiters();
     }
 
     pub fn close(&self) {
@@ -899,8 +908,9 @@ impl SecureConnection {
 
 fn retire_old_writer_transport(old: WriterTransport) {
     tokio::spawn(async move {
-        // Brief grace window so any bytes sitting in the OS socket buffer flush cleanly before FIN.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Make-Before-Break grace window (1500 ms, comfortably longer than initial 180 ms UDP RTO)
+        // so the slower peer completes NYUP + hot-swap before receiving FIN on the old Relay socket.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         match old {
             WriterTransport::Tcp(mut wh) => {
                 let _ = wh.shutdown().await;
@@ -956,11 +966,53 @@ async fn run_unified_writer_loop(
                     last_sndbuf = 64 * 1024;
                 }
                 WriterControl::Shutdown => {
+                    // Best-effort flush of any queued Critical frames (e.g. MsgType::Disconnect)
+                    // before tearing down the transport so the peer sees the disconnect reason.
+                    let mut flushed_critical = 0usize;
+                    while flushed_critical < 4 {
+                        let next_crit = {
+                            let mut q = shared.queue.lock();
+                            q.pop_next_with_bulk_gate(false)
+                                .filter(|f| f.priority == PacketPriority::Critical)
+                        };
+                        let Some(frame) = next_crit else { break };
+                        flushed_critical += 1;
+                        let wire_opt = if frame.encrypt {
+                            send_cipher.as_ref().and_then(|cipher| {
+                                let seq = send_seq;
+                                send_seq = send_seq.wrapping_add(1);
+                                let aad = build_frame_aad(frame.msg_type.code(), seq);
+                                cipher
+                                    .encrypt(seq, &aad, &frame.payload)
+                                    .ok()
+                                    .map(|ct| encode_wire_frame(frame.msg_type, &ct))
+                            })
+                        } else {
+                            Some(encode_wire_frame(frame.msg_type, &frame.payload))
+                        };
+                        if let Some(wire_bytes) = wire_opt {
+                            match &mut transport {
+                                WriterTransport::Tcp(wh) => {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(120),
+                                        wh.write_all(&wire_bytes),
+                                    )
+                                    .await;
+                                }
+                                WriterTransport::Udp(uw) => {
+                                    let _ = uw.send_bytes(&wire_bytes);
+                                }
+                            }
+                        }
+                    }
                     match &mut transport {
                         WriterTransport::Tcp(wh) => {
                             let _ = wh.shutdown().await;
                         }
                         WriterTransport::Udp(uw) => {
+                            if flushed_critical > 0 {
+                                tokio::time::sleep(Duration::from_millis(35)).await;
+                            }
                             uw.close();
                         }
                     }
@@ -975,8 +1027,20 @@ async fn run_unified_writer_loop(
             && last_sndbuf <= 64 * 1024
             && last_media_tx.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
         let bulk_pacing_interval = Duration::from_millis(200);
-        let bulk_wait = if narrow_media_active {
-            last_bulk_tx.and_then(|t| bulk_pacing_interval.checked_sub(t.elapsed()))
+        let bulk_wait = if is_tcp {
+            if narrow_media_active {
+                last_bulk_tx.and_then(|t| bulk_pacing_interval.checked_sub(t.elapsed()))
+            } else {
+                None
+            }
+        } else if let WriterTransport::Udp(ref uw) = transport {
+            // Apply Bulk backpressure on P2P UDP so FileTransferManager's 128 KB queue cap
+            // engages cleanly instead of dumping unbounded file chunks into ReliableUdpChannel.
+            if uw.reliable_pending_bytes() >= 96 * 1024 {
+                Some(Duration::from_millis(15))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -984,12 +1048,8 @@ async fn run_unified_writer_loop(
 
         let (next, has_deferred_bulk) = {
             let mut q = shared.queue.lock();
-            let frame = if is_tcp {
-                q.pop_next_with_bulk_gate(allow_bulk)
-            } else {
-                q.pop_next()
-            };
-            let deferred = is_tcp && frame.is_none() && !allow_bulk && q.bulk_queued_bytes() > 0;
+            let frame = q.pop_next_with_bulk_gate(allow_bulk);
+            let deferred = frame.is_none() && !allow_bulk && q.bulk_queued_bytes() > 0;
             (frame, deferred)
         };
 
@@ -1063,13 +1123,92 @@ async fn run_unified_writer_loop(
                         .in_flight_write_bytes
                         .fetch_add(wire_bytes.len(), Ordering::Relaxed);
                 }
-                let res = write_half.write_all(&wire_bytes).await;
+                let mut swapped_during_write: Option<(WriterTransport, Aes256GcmCipher)> = None;
+                let mut shutdown_during_write = false;
+                let write_res = tokio::select! {
+                    r = write_half.write_all(&wire_bytes) => Some(r),
+                    maybe_cmd = control_rx.recv() => {
+                        match maybe_cmd {
+                            Some(WriterControl::HotSwapTransport {
+                                transport: new_transport,
+                                send_cipher: new_cipher,
+                            }) => {
+                                swapped_during_write = Some((new_transport, new_cipher));
+                            }
+                            Some(WriterControl::Shutdown) => {
+                                shutdown_during_write = true;
+                            }
+                            Some(WriterControl::EnableEncryption(c)) => {
+                                send_cipher = Some(c);
+                                send_seq = 0;
+                            }
+                            Some(WriterControl::SetTcpSendBufferSize(_)) | None => {}
+                        }
+                        None
+                    }
+                };
                 if is_media {
                     shared
                         .in_flight_write_bytes
                         .fetch_sub(wire_bytes.len(), Ordering::Relaxed);
                 }
-                if res.is_err() {
+                if shutdown_during_write {
+                    if let WriterTransport::Tcp(ref mut wh) = transport {
+                        let _ = wh.shutdown().await;
+                    }
+                    shared.closed.store(true, Ordering::SeqCst);
+                    return;
+                }
+                if let Some((new_transport, new_cipher)) = swapped_during_write {
+                    let old = std::mem::replace(&mut transport, new_transport);
+                    retire_old_writer_transport(old);
+                    send_cipher = Some(new_cipher);
+                    send_seq = 0;
+                    media_frame_seq = 1;
+                    media_pkt_seq = 1;
+                    last_sndbuf = 64 * 1024;
+                    if frame.priority == PacketPriority::Critical {
+                        shared.queue.lock().enqueue_with_priority(
+                            frame.msg_type,
+                            frame.payload,
+                            frame.priority,
+                            frame.encrypt,
+                        );
+                    }
+                    continue;
+                }
+                if let Some(Err(_)) = write_res {
+                    // Before declaring the session dead on an old Relay TCP write error, check if
+                    // a HotSwapTransport control command is already queued!
+                    let mut recovered_swap: Option<(WriterTransport, Aes256GcmCipher)> = None;
+                    while let Ok(cmd) = control_rx.try_recv() {
+                        if let WriterControl::HotSwapTransport {
+                            transport: new_transport,
+                            send_cipher: new_cipher,
+                        } = cmd
+                        {
+                            recovered_swap = Some((new_transport, new_cipher));
+                            break;
+                        }
+                    }
+                    if let Some((new_transport, new_cipher)) = recovered_swap {
+                        let old = std::mem::replace(&mut transport, new_transport);
+                        retire_old_writer_transport(old);
+                        send_cipher = Some(new_cipher);
+                        send_seq = 0;
+                        media_frame_seq = 1;
+                        media_pkt_seq = 1;
+                        last_sndbuf = 64 * 1024;
+                        if frame.priority == PacketPriority::Critical {
+                            shared.queue.lock().enqueue_with_priority(
+                                frame.msg_type,
+                                frame.payload,
+                                frame.priority,
+                                frame.encrypt,
+                            );
+                        }
+                        continue;
+                    }
                     shared.closed.store(true, Ordering::SeqCst);
                     return;
                 }

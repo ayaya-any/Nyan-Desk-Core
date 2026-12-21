@@ -43,11 +43,27 @@ const PKT_CLOSE: u8 = 6;
 const MIN_CWND: f64 = 4.0;
 const INITIAL_CWND: f64 = 14.0;
 const MAX_CWND: f64 = 192.0;
-const MAX_PACING_BURST_PKTS: f64 = 4.0;
+const MAX_PACING_BURST_PKTS: f64 = 16.0;
+const MAX_UNSENT_MEDIA_PKTS: usize = 512;
 const MIN_RTO_MS: u64 = 40;
 const MAX_RTO_MS: u64 = 1500;
 const KEEPALIVE_INTERVAL_MS: u64 = 2500;
 const IDLE_TIMEOUT_MS: u64 = 15_000;
+
+#[inline]
+fn next_nonzero_seq(seq: u32) -> u32 {
+    let n = seq.wrapping_add(1);
+    if n == 0 { 1 } else { n }
+}
+
+#[inline]
+fn add_nonzero_seq(base: u32, offset: u32) -> u32 {
+    let mut s = base;
+    for _ in 0..offset {
+        s = next_nonzero_seq(s);
+    }
+    s
+}
 
 #[derive(Debug, Error)]
 pub enum UdpChannelError {
@@ -110,7 +126,7 @@ pub(crate) fn bind_dual_stack_udp(prefer_v6: bool) -> io::Result<(UdpSocket, boo
     Ok((UdpSocket::from_std(std_sock)?, false))
 }
 
-pub(crate) fn adapt_target_addr(socket_is_v6: bool, addr: SocketAddr) -> Option<SocketAddr> {
+pub fn adapt_target_addr(socket_is_v6: bool, addr: SocketAddr) -> Option<SocketAddr> {
     match (socket_is_v6, addr) {
         (true, SocketAddr::V6(v6)) => Some(SocketAddr::V6(v6)),
         (true, SocketAddr::V4(v4)) => Some(SocketAddr::V6(SocketAddrV6::new(
@@ -228,6 +244,7 @@ pub struct ReliableUdpChannel {
     rx_stream: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
     rx_media_stream: Option<mpsc::UnboundedReceiver<IncomingMediaDatagram>>,
     pending_bytes: Arc<AtomicUsize>,
+    media_pending_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     close_notify: Arc<Notify>,
     telemetry: Arc<RwLock<TransportTelemetry>>,
@@ -240,6 +257,7 @@ pub struct ReliableUdpWriter {
     tx_queue: mpsc::UnboundedSender<Vec<u8>>,
     tx_media_queue: mpsc::UnboundedSender<OutgoingMediaDatagram>,
     pending_bytes: Arc<AtomicUsize>,
+    media_pending_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     close_notify: Arc<Notify>,
     telemetry: Arc<RwLock<TransportTelemetry>>,
@@ -288,12 +306,23 @@ impl ReliableUdpWriter {
             header_meta,
             payload,
         );
-        self.tx_media_queue
+        let raw_len = raw_bytes.len();
+        self.media_pending_bytes.fetch_add(raw_len, Ordering::Relaxed);
+        if self
+            .tx_media_queue
             .send(OutgoingMediaDatagram {
                 raw_bytes,
                 immediate: false,
             })
-            .map_err(|_| UdpChannelError::Closed)
+            .is_err()
+        {
+            self.media_pending_bytes.fetch_sub(
+                raw_len.min(self.media_pending_bytes.load(Ordering::Relaxed)),
+                Ordering::Relaxed,
+            );
+            return Err(UdpChannelError::Closed);
+        }
+        Ok(())
     }
 
     /// Sends a lightweight `PKT_MEDIA_ACK` telemetry packet reporting datagram loss & FEC recovery.
@@ -325,6 +354,14 @@ impl ReliableUdpWriter {
 
     pub fn pending_bytes(&self) -> usize {
         self.pending_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn reliable_pending_bytes(&self) -> usize {
+        self.pending_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn media_pending_bytes(&self) -> usize {
+        self.media_pending_bytes.load(Ordering::Relaxed)
     }
 
     pub fn telemetry(&self) -> TransportTelemetry {
@@ -530,7 +567,9 @@ impl ReliableUdpChannel {
             fec_recovered_frames: 0,
         }));
 
+        let media_pending_bytes = Arc::new(AtomicUsize::new(0));
         let task_pending = Arc::clone(&pending_bytes);
+        let task_media_pending = Arc::clone(&media_pending_bytes);
         let task_closed = Arc::clone(&closed);
         let task_close_notify = Arc::clone(&close_notify);
         let task_telemetry = Arc::clone(&telemetry);
@@ -545,6 +584,7 @@ impl ReliableUdpChannel {
                 tx_stream,
                 tx_media_stream,
                 task_pending,
+                task_media_pending,
                 task_closed,
                 task_close_notify,
                 task_telemetry,
@@ -560,6 +600,7 @@ impl ReliableUdpChannel {
             rx_stream: Some(rx_stream),
             rx_media_stream: Some(rx_media_stream),
             pending_bytes,
+            media_pending_bytes,
             closed,
             close_notify,
             telemetry,
@@ -588,6 +629,7 @@ impl ReliableUdpChannel {
             tx_queue: self.tx_queue,
             tx_media_queue: self.tx_media_queue,
             pending_bytes: self.pending_bytes,
+            media_pending_bytes: self.media_pending_bytes,
             closed: self.closed,
             close_notify: self.close_notify,
             telemetry: self.telemetry,
@@ -612,6 +654,7 @@ async fn run_udp_loop(
     tx_stream: mpsc::UnboundedSender<Vec<u8>>,
     tx_media_stream: mpsc::UnboundedSender<IncomingMediaDatagram>,
     pending_bytes: Arc<AtomicUsize>,
+    media_pending_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     close_notify: Arc<Notify>,
     telemetry_out: Arc<RwLock<TransportTelemetry>>,
@@ -621,6 +664,7 @@ async fn run_udp_loop(
     let mut in_flight: BTreeMap<u32, InFlightChunk> = BTreeMap::new();
     let mut next_send_seq: u32 = 1;
     let mut total_fec_recovered: u64 = 0;
+    let mut avg_media_pkt_bytes: f64 = 1100.0;
 
     // Receiver reorder buffer
     let mut next_recv_seq: u32 = 1;
@@ -662,7 +706,7 @@ async fn run_udp_loop(
     let build_sack_mask = |expected: u32, ooo: &BTreeMap<u32, Vec<u8>>| -> u32 {
         let mut mask = 0u32;
         for bit in 0..32u32 {
-            if ooo.contains_key(&expected.wrapping_add(1 + bit)) {
+            if ooo.contains_key(&add_nonzero_seq(expected, 1 + bit)) {
                 mask |= 1u32 << bit;
             }
         }
@@ -690,9 +734,15 @@ async fn run_udp_loop(
                     if m.immediate {
                         let _ = socket.send_to(&m.raw_bytes, peer_addr).await;
                     } else {
-                        // Bounded non-blocking media queue (max 96 datagrams ~ 100 KB) prevents latency pile-up
-                        if unsent_media.len() >= 96 {
-                            unsent_media.pop_front();
+                        // Cap comfortably above max single-frame RS-FEC shards (128+32=160) so large
+                        // IDR keyframes are never truncated locally at 0% network loss.
+                        while unsent_media.len() >= MAX_UNSENT_MEDIA_PKTS {
+                            if let Some(dropped) = unsent_media.pop_front() {
+                                media_pending_bytes.fetch_sub(
+                                    dropped.len().min(media_pending_bytes.load(Ordering::Relaxed)),
+                                    Ordering::Relaxed,
+                                );
+                            }
                         }
                         unsent_media.push_back(m.raw_bytes);
                     }
@@ -750,10 +800,10 @@ async fn run_udp_loop(
                         let diff = seq.wrapping_sub(next_recv_seq) as i32;
                         if diff == 0 {
                             let _ = tx_stream.send(pkt.payload.to_vec());
-                            next_recv_seq = next_recv_seq.wrapping_add(1);
+                            next_recv_seq = next_nonzero_seq(next_recv_seq);
                             while let Some(buf) = recv_ooo.remove(&next_recv_seq) {
                                 let _ = tx_stream.send(buf);
-                                next_recv_seq = next_recv_seq.wrapping_add(1);
+                                next_recv_seq = next_nonzero_seq(next_recv_seq);
                             }
                             in_order_since_ack += 1;
                             ack_pending = true;
@@ -805,6 +855,21 @@ async fn run_udp_loop(
                             0
                         };
                         total_fec_recovered = total_fec_recovered.saturating_add(fec_delta as u64);
+                        if rx_delta > 0 {
+                            // Credit delivered UDP media datagrams into delivery-rate BWE & cwnd
+                            // so Stage 4 pacing never deadlocks when PKT_DATA is sparse.
+                            let acked_media_bytes =
+                                ((rx_delta as f64) * avg_media_pkt_bytes).round() as u64;
+                            window_acked_bytes = window_acked_bytes.saturating_add(acked_media_bytes);
+                            if lost_delta == 0 {
+                                let grow = if cwnd < ssthresh {
+                                    (rx_delta as f64 * 0.5).min(8.0)
+                                } else {
+                                    (rx_delta as f64 / cwnd.max(1.0)).min(4.0)
+                                };
+                                cwnd = (cwnd + grow).clamp(MIN_CWND, MAX_CWND);
+                            }
+                        }
                         let total = rx_delta.saturating_add(lost_delta);
                         if total > 0 {
                             let media_loss = (lost_delta as f32 / total as f32).clamp(0.0, 1.0);
@@ -847,7 +912,7 @@ async fn run_udp_loop(
                     let mut highest_sacked: Option<u32> = None;
                     for bit in 0..32u32 {
                         if (sack & (1u32 << bit)) != 0 {
-                            let seq_s = ack_num.wrapping_add(1 + bit);
+                            let seq_s = add_nonzero_seq(ack_num, 1 + bit);
                             if let Some(ch) = in_flight.get_mut(&seq_s) {
                                 if !ch.sacked {
                                     ch.sacked = true;
@@ -922,7 +987,7 @@ async fn run_udp_loop(
                             let early_retransmit = highest_sacked.is_some()
                                 && in_flight_len <= 4
                                 && now.duration_since(head.last_sent) >= Duration::from_millis(12);
-                            if (dup_ack_count == 3 || early_retransmit)
+                            if (dup_ack_count >= 3 || early_retransmit)
                                 && now.duration_since(head.last_sent) >= Duration::from_millis(12)
                             {
                                 let sack_now = build_sack_mask(next_recv_seq, &recv_ooo);
@@ -1017,7 +1082,12 @@ async fn run_udp_loop(
                 pacing_tokens = (pacing_tokens + pacing_pkts_per_sec * dt_sec).min(MAX_PACING_BURST_PKTS);
 
                 // Retransmit RTO expired packets & Tail Loss Probe (TLP)
-                let tlp_threshold_ms = ((srtt_ms * 2.0) as u64).clamp(25, rto_ms);
+                // Do not fire premature 25ms TLP during cold start before the first RTT sample arrives.
+                let tlp_threshold_ms = if srtt_ms > 0.0 {
+                    ((srtt_ms * 2.0) as u64).clamp(25, rto_ms)
+                } else {
+                    rto_ms
+                };
                 let is_small_tail = in_flight.len() <= 2 && unsent_chunks.is_empty();
                 let mut had_rto_timeout = false;
 
@@ -1055,7 +1125,13 @@ async fn run_udp_loop(
             let Some(pkt_bytes) = unsent_media.pop_front() else {
                 break;
             };
+            let pkt_len = pkt_bytes.len();
             if socket.send_to(&pkt_bytes, peer_addr).await.is_ok() {
+                media_pending_bytes.fetch_sub(
+                    pkt_len.min(media_pending_bytes.load(Ordering::Relaxed)),
+                    Ordering::Relaxed,
+                );
+                avg_media_pkt_bytes = avg_media_pkt_bytes * 0.85 + (pkt_len as f64) * 0.15;
                 pacing_tokens -= 1.0;
             } else {
                 unsent_media.push_front(pkt_bytes);
@@ -1074,12 +1150,9 @@ async fn run_udp_loop(
                 break;
             };
             let seq = next_send_seq;
-            next_send_seq = next_send_seq.wrapping_add(1);
-            if next_send_seq == 0 {
-                next_send_seq = 1;
-            }
             let pkt_bytes = encode_packet(PKT_DATA, seq, next_recv_seq, sack_now, &data);
             if socket.send_to(&pkt_bytes, peer_addr).await.is_ok() {
+                next_send_seq = next_nonzero_seq(seq);
                 pacing_tokens -= 1.0;
                 window_sent_pkts += 1;
                 in_flight.insert(
