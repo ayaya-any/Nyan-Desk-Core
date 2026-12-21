@@ -17,7 +17,8 @@ pub const FRAME_HEADER_SIZE: usize = 10; // 4B magic BE + 2B type BE + 4B len BE
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum MsgType {
-    // Handshake (plaintext, authenticated via ECDH + ECDSA identity + PBKDF2/HMAC)
+    // Handshake: ServerHello and ClientHello are plaintext (authenticated via ECDH + ECDSA identity + PBKDF2/HMAC);
+    // AES-256-GCM is activated immediately after ClientHello so AuthResult is the first encrypted frame (s2c seq = 0).
     ServerHello = 0x0001,
     ClientHello = 0x0002,
     AuthResult = 0x0003,

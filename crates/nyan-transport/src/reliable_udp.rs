@@ -723,6 +723,8 @@ async fn run_udp_loop(
                 let now = Instant::now();
                 last_recv = now;
 
+                let mut process_ack: Option<(u32, u32, bool)> = None;
+
                 match pkt.pkt_type {
                     PKT_PUNCH => {
                         if pkt.payload == punch_payload.as_slice() {
@@ -730,12 +732,20 @@ async fn run_udp_loop(
                             let _ = socket.send_to(&ack_pkt, peer_addr).await;
                         }
                     }
-                    PKT_PUNCH_ACK | PKT_KEEPALIVE => {}
+                    PKT_PUNCH_ACK => {}
+                    PKT_KEEPALIVE => {
+                        if pkt.ack > 0 {
+                            process_ack = Some((pkt.ack, pkt.sack_mask, false));
+                        }
+                    }
                     PKT_CLOSE => {
                         closed.store(true, Ordering::SeqCst);
                         break;
                     }
                     PKT_DATA => {
+                        if pkt.ack > 0 {
+                            process_ack = Some((pkt.ack, pkt.sack_mask, false));
+                        }
                         let seq = pkt.seq;
                         let diff = seq.wrapping_sub(next_recv_seq) as i32;
                         if diff == 0 {
@@ -770,126 +780,7 @@ async fn run_udp_loop(
                         }
                     }
                     PKT_ACK => {
-                        let ack_num = pkt.ack;
-                        let sack = pkt.sack_mask;
-
-                        // Remove all cumulatively ACKed chunks (< ack_num)
-                        let mut newly_acked = 0u32;
-                        let mut rtt_sample_ms: Option<f64> = None;
-                        let acked_keys: Vec<u32> = in_flight
-                            .keys()
-                            .copied()
-                            .filter(|&k| (ack_num.wrapping_sub(k) as i32) > 0)
-                            .collect();
-
-                        for k in acked_keys {
-                            if let Some(chunk) = in_flight.remove(&k) {
-                                pending_bytes.fetch_sub(
-                                    chunk.data.len().min(pending_bytes.load(Ordering::Relaxed)),
-                                    Ordering::Relaxed,
-                                );
-                                window_acked_bytes += (chunk.data.len() + UDP_HEADER_SIZE) as u64;
-                                newly_acked += 1;
-                                if chunk.retransmits == 0 {
-                                    rtt_sample_ms = Some(now.duration_since(chunk.first_sent).as_secs_f64() * 1000.0);
-                                }
-                            }
-                        }
-
-                        // Mark SACKed packets & track highest SACKed seq for Early Retransmit
-                        let mut highest_sacked: Option<u32> = None;
-                        for bit in 0..32u32 {
-                            if (sack & (1u32 << bit)) != 0 {
-                                let seq_s = ack_num.wrapping_add(1 + bit);
-                                if let Some(ch) = in_flight.get_mut(&seq_s) {
-                                    if !ch.sacked {
-                                        ch.sacked = true;
-                                        window_acked_bytes += (ch.data.len() + UDP_HEADER_SIZE) as u64;
-                                    }
-                                    highest_sacked = Some(seq_s);
-                                }
-                            }
-                        }
-
-                        if let Some(sample) = rtt_sample_ms {
-                            let sample = sample.clamp(1.0, 5000.0);
-                            if srtt_ms == 0.0 {
-                                srtt_ms = sample;
-                                rttvar_ms = sample / 2.0;
-                            } else {
-                                let diff = (srtt_ms - sample).abs();
-                                rttvar_ms = 0.75 * rttvar_ms + 0.25 * diff;
-                                srtt_ms = 0.875 * srtt_ms + 0.125 * sample;
-                            }
-                            rto_ms = ((srtt_ms + (4.0 * rttvar_ms).max(15.0)) as u64)
-                                .clamp(MIN_RTO_MS, MAX_RTO_MS);
-
-                            let sample_u32 = sample.round().max(1.0) as u32;
-                            min_rtt_window.push_back((now, sample_u32));
-                            while let Some(&(ts, _)) = min_rtt_window.front() {
-                                if now.duration_since(ts) > Duration::from_secs(20) {
-                                    min_rtt_window.pop_front();
-                                } else {
-                                    break;
-                                }
-                            }
-                            min_rtt_ms = min_rtt_window.iter().map(|&(_, r)| r).min().unwrap_or(sample_u32);
-                        }
-
-                        if newly_acked > 0 {
-                            last_peer_ack = ack_num;
-                            dup_ack_count = 0;
-
-                            let queuing_ms = (srtt_ms as u32).saturating_sub(min_rtt_ms);
-                            if queuing_ms > 25 && now.duration_since(last_delay_trim) >= Duration::from_millis(80) {
-                                // Delay-aware trim before router buffer overflows!
-                                let rtt_sec = (min_rtt_ms.max(10) as f64) / 1000.0;
-                                let target_cwnd = if estimated_bw_bps > 0 {
-                                    let bdp = (estimated_bw_bps as f64 / 8.0) * rtt_sec / (UDP_MAX_CHUNK_SIZE as f64);
-                                    (bdp * 1.25).clamp(MIN_CWND, MAX_CWND)
-                                } else {
-                                    (cwnd * 0.85).max(MIN_CWND)
-                                };
-                                cwnd = (cwnd * 0.88).max(target_cwnd).clamp(MIN_CWND, MAX_CWND);
-                                ssthresh = ssthresh.min(cwnd.max(MIN_CWND));
-                                last_delay_trim = now;
-                            } else {
-                                // Slow start or congestion avoidance
-                                for _ in 0..newly_acked {
-                                    if cwnd < ssthresh {
-                                        cwnd = (cwnd + 1.0).min(MAX_CWND);
-                                    } else {
-                                        cwnd = (cwnd + 1.0 / cwnd.max(1.0)).min(MAX_CWND);
-                                    }
-                                }
-                            }
-                        } else if ack_num == last_peer_ack && !in_flight.is_empty() {
-                            dup_ack_count += 1;
-                            let in_flight_len = in_flight.len();
-                            if let Some(head) = in_flight.get_mut(&ack_num) {
-                                head.dup_ack_hits += 1;
-                                // Fast Retransmit (3 dup-acks) OR Early Retransmit (small flight & later packet SACKed)
-                                let early_retransmit = highest_sacked.is_some()
-                                    && in_flight_len <= 4
-                                    && now.duration_since(head.last_sent) >= Duration::from_millis(12);
-                                if (dup_ack_count == 3 || early_retransmit)
-                                    && now.duration_since(head.last_sent) >= Duration::from_millis(12)
-                                {
-                                    let sack_now = build_sack_mask(next_recv_seq, &recv_ooo);
-                                    let pkt_bytes = encode_packet(PKT_DATA, head.seq, next_recv_seq, sack_now, &head.data);
-                                    let _ = socket.send_to(&pkt_bytes, peer_addr).await;
-                                    head.last_sent = now;
-                                    head.retransmits += 1;
-                                    window_retrans_pkts += 1;
-                                    window_sent_pkts += 1;
-
-                                    // Gentle 0.7x multiplicative decrease
-                                    ssthresh = (cwnd * 0.70).max(MIN_CWND);
-                                    cwnd = ssthresh;
-                                    dup_ack_count = 0;
-                                }
-                            }
-                        }
+                        process_ack = Some((pkt.ack, pkt.sack_mask, true));
                     }
                     PKT_MEDIA_DATAGRAM => {
                         let _ = tx_media_stream.send(IncomingMediaDatagram {
@@ -924,6 +815,131 @@ async fn run_udp_loop(
                         }
                     }
                     _ => {}
+                }
+
+                // Process explicit PKT_ACK as well as piggybacked ACKs inside PKT_DATA / PKT_KEEPALIVE
+                // (Android ReliableUdpChannel piggybacks ACKs on outgoing PKT_DATA and suppresses redundant PKT_ACK).
+                if let Some((ack_num, sack, is_explicit_ack)) = process_ack {
+                    // Remove all cumulatively ACKed chunks (< ack_num)
+                    let mut newly_acked = 0u32;
+                    let mut rtt_sample_ms: Option<f64> = None;
+                    let acked_keys: Vec<u32> = in_flight
+                        .keys()
+                        .copied()
+                        .filter(|&k| (ack_num.wrapping_sub(k) as i32) > 0)
+                        .collect();
+
+                    for k in acked_keys {
+                        if let Some(chunk) = in_flight.remove(&k) {
+                            pending_bytes.fetch_sub(
+                                chunk.data.len().min(pending_bytes.load(Ordering::Relaxed)),
+                                Ordering::Relaxed,
+                            );
+                            window_acked_bytes += (chunk.data.len() + UDP_HEADER_SIZE) as u64;
+                            newly_acked += 1;
+                            if chunk.retransmits == 0 {
+                                rtt_sample_ms = Some(now.duration_since(chunk.first_sent).as_secs_f64() * 1000.0);
+                            }
+                        }
+                    }
+
+                    // Mark SACKed packets & track highest SACKed seq for Early Retransmit
+                    let mut highest_sacked: Option<u32> = None;
+                    for bit in 0..32u32 {
+                        if (sack & (1u32 << bit)) != 0 {
+                            let seq_s = ack_num.wrapping_add(1 + bit);
+                            if let Some(ch) = in_flight.get_mut(&seq_s) {
+                                if !ch.sacked {
+                                    ch.sacked = true;
+                                    window_acked_bytes += (ch.data.len() + UDP_HEADER_SIZE) as u64;
+                                }
+                                highest_sacked = Some(seq_s);
+                            }
+                        }
+                    }
+
+                    if let Some(sample) = rtt_sample_ms {
+                        let sample = sample.clamp(1.0, 5000.0);
+                        if srtt_ms == 0.0 {
+                            srtt_ms = sample;
+                            rttvar_ms = sample / 2.0;
+                        } else {
+                            let diff = (srtt_ms - sample).abs();
+                            rttvar_ms = 0.75 * rttvar_ms + 0.25 * diff;
+                            srtt_ms = 0.875 * srtt_ms + 0.125 * sample;
+                        }
+                        rto_ms = ((srtt_ms + (4.0 * rttvar_ms).max(15.0)) as u64)
+                            .clamp(MIN_RTO_MS, MAX_RTO_MS);
+
+                        let sample_u32 = sample.round().max(1.0) as u32;
+                        min_rtt_window.push_back((now, sample_u32));
+                        while let Some(&(ts, _)) = min_rtt_window.front() {
+                            if now.duration_since(ts) > Duration::from_secs(20) {
+                                min_rtt_window.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        min_rtt_ms = min_rtt_window.iter().map(|&(_, r)| r).min().unwrap_or(sample_u32);
+                    }
+
+                    if newly_acked > 0 {
+                        last_peer_ack = ack_num;
+                        dup_ack_count = 0;
+
+                        let queuing_ms = (srtt_ms as u32).saturating_sub(min_rtt_ms);
+                        if queuing_ms > 25 && now.duration_since(last_delay_trim) >= Duration::from_millis(80) {
+                            // Delay-aware trim before router buffer overflows!
+                            let rtt_sec = (min_rtt_ms.max(10) as f64) / 1000.0;
+                            let target_cwnd = if estimated_bw_bps > 0 {
+                                let bdp = (estimated_bw_bps as f64 / 8.0) * rtt_sec / (UDP_MAX_CHUNK_SIZE as f64);
+                                (bdp * 1.25).clamp(MIN_CWND, MAX_CWND)
+                            } else {
+                                (cwnd * 0.85).max(MIN_CWND)
+                            };
+                            cwnd = (cwnd * 0.88).max(target_cwnd).clamp(MIN_CWND, MAX_CWND);
+                            ssthresh = ssthresh.min(cwnd.max(MIN_CWND));
+                            last_delay_trim = now;
+                        } else {
+                            // Slow start or congestion avoidance
+                            for _ in 0..newly_acked {
+                                if cwnd < ssthresh {
+                                    cwnd = (cwnd + 1.0).min(MAX_CWND);
+                                } else {
+                                    cwnd = (cwnd + 1.0 / cwnd.max(1.0)).min(MAX_CWND);
+                                }
+                            }
+                        }
+                    } else if ack_num == last_peer_ack
+                        && !in_flight.is_empty()
+                        && (is_explicit_ack || highest_sacked.is_some())
+                    {
+                        dup_ack_count += 1;
+                        let in_flight_len = in_flight.len();
+                        if let Some(head) = in_flight.get_mut(&ack_num) {
+                            head.dup_ack_hits += 1;
+                            // Fast Retransmit (3 dup-acks) OR Early Retransmit (small flight & later packet SACKed)
+                            let early_retransmit = highest_sacked.is_some()
+                                && in_flight_len <= 4
+                                && now.duration_since(head.last_sent) >= Duration::from_millis(12);
+                            if (dup_ack_count == 3 || early_retransmit)
+                                && now.duration_since(head.last_sent) >= Duration::from_millis(12)
+                            {
+                                let sack_now = build_sack_mask(next_recv_seq, &recv_ooo);
+                                let pkt_bytes = encode_packet(PKT_DATA, head.seq, next_recv_seq, sack_now, &head.data);
+                                let _ = socket.send_to(&pkt_bytes, peer_addr).await;
+                                head.last_sent = now;
+                                head.retransmits += 1;
+                                window_retrans_pkts += 1;
+                                window_sent_pkts += 1;
+
+                                // Gentle 0.7x multiplicative decrease
+                                ssthresh = (cwnd * 0.70).max(MIN_CWND);
+                                cwnd = ssthresh;
+                                dup_ack_count = 0;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1150,5 +1166,66 @@ mod tests {
 
         tx_a.close();
         tx_b.close();
+    }
+
+    #[tokio::test]
+    async fn piggybacked_ack_in_data_packet_clears_in_flight() {
+        let host_prepared = PreparedUdpSocket::bind(false).unwrap();
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host_prepared.local_addr().port());
+        let peer_addr = peer_sock.local_addr().unwrap();
+        let token = "piggyback-ack-test";
+        let token_bytes = token.as_bytes();
+
+        // Simulate an Android peer manually punching with raw UDP packets
+        let peer_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let punch = encode_packet(PKT_PUNCH, 0, 0, 0, token_bytes);
+            let punch_ack = encode_packet(PKT_PUNCH_ACK, 0, 0, 0, token_bytes);
+            for _ in 0..5 {
+                let _ = peer_sock.send_to(&punch, host_addr).await;
+                let _ = peer_sock.send_to(&punch_ack, host_addr).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Wait for host's first PKT_DATA (seq = 1)
+            let got_seq = loop {
+                let (n, _) = peer_sock.recv_from(&mut buf).await.unwrap();
+                if let Some(pkt) = decode_packet(&buf[..n]) {
+                    if pkt.pkt_type == PKT_DATA {
+                        assert_eq!(pkt.payload, b"hello-from-host");
+                        break pkt.seq;
+                    }
+                }
+            };
+            // Reply ONLY with a PKT_DATA piggybacking ack = got_seq + 1 (no standalone PKT_ACK!)
+            let piggy = encode_packet(PKT_DATA, 1, got_seq + 1, 0, b"reply-with-piggy-ack");
+            peer_sock.send_to(&piggy, host_addr).await.unwrap();
+            peer_sock
+        });
+
+        let host_ch = host_prepared
+            .punch_and_connect(token, vec![peer_addr], Duration::from_secs(3))
+            .await
+            .expect("host punch failed");
+        let (mut host_rx, host_tx) = host_ch.split();
+
+        host_tx.send_bytes(b"hello-from-host").unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), host_rx.recv_chunk())
+            .await
+            .expect("timed out waiting for peer reply")
+            .expect("stream closed");
+        assert_eq!(reply, b"reply-with-piggy-ack");
+
+        // pending_bytes MUST drop to 0 strictly from the piggybacked ACK inside PKT_DATA!
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while host_tx.pending_bytes() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("piggybacked ACK in PKT_DATA did not clear host in-flight pending_bytes");
+
+        let _peer_sock = peer_task.await.unwrap();
+        host_tx.close();
     }
 }

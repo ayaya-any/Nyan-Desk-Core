@@ -218,6 +218,13 @@ impl FileTransferManager {
 
     pub fn handle_file_mkdir_request(&self, payload: &[u8], writer: &SecureWriter) {
         if let Ok((request_id, parent, name)) = deserialize_file_mkdir_request(payload) {
+            if parent.trim().is_empty() {
+                let _ = writer.send_frame(
+                    MsgType::FileMkdirResponse,
+                    serialize_file_mkdir_response(request_id, false, "请先进入具体磁盘目录"),
+                );
+                return;
+            }
             let clean_name = Path::new(&name)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -630,7 +637,7 @@ impl FileTransferManager {
         });
     }
 
-    pub fn handle_complete(&mut self, payload: &[u8]) {
+    pub fn handle_complete(&mut self, payload: &[u8], writer: &SecureWriter) {
         let Ok(msg) = deserialize_file_transfer_complete(payload) else {
             return;
         };
@@ -663,6 +670,19 @@ impl FileTransferManager {
                 }
             }
         };
+
+        // Acknowledge verification & disk commit back to sender (required by Android uploader and
+        // harmless for Rust senders since `self.incoming.remove` prevents any echo loop).
+        let ack = FileTransferCompleteMsg {
+            transfer_id: inc.transfer_id,
+            ok,
+            sha256: Vec::new(),
+            error: error.clone(),
+        };
+        let _ = writer.send_frame(
+            MsgType::FileTransferComplete,
+            serialize_file_transfer_complete(&ack),
+        );
 
         self.progress_updates.push(TransferProgress {
             transfer_id: inc.transfer_id,
@@ -855,10 +875,11 @@ mod tests {
             .start_upload(&src_file, dst_dir.to_str().unwrap(), &c_tx)
             .unwrap();
 
-        // Pump messages between client and server until upload finishes
+        // Pump messages between client and server until upload finishes AND client receives completion ACK
         let mut server_done = false;
+        let mut client_got_complete_ack = false;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !server_done && tokio::time::Instant::now() < deadline {
+        while (!server_done || !client_got_complete_ack) && tokio::time::Instant::now() < deadline {
             client_ft.pump_outgoing(&c_tx);
             tokio::select! {
                 Ok(f) = s_rx.recv_frame() => {
@@ -866,15 +887,24 @@ mod tests {
                         MsgType::FileTransferOffer => server_ft.handle_offer(&f.payload, &dst_dir, &s_tx),
                         MsgType::FileTransferChunk => server_ft.handle_chunk(&f.payload, &s_tx),
                         MsgType::FileTransferComplete => {
-                            server_ft.handle_complete(&f.payload);
+                            server_ft.handle_complete(&f.payload, &s_tx);
                             server_done = true;
                         }
                         _ => {}
                     }
                 }
                 Ok(f) = c_rx.recv_frame() => {
-                    if f.msg_type == MsgType::FileTransferAccept {
-                        client_ft.handle_accept(&f.payload);
+                    match f.msg_type {
+                        MsgType::FileTransferAccept => client_ft.handle_accept(&f.payload),
+                        MsgType::FileTransferComplete => {
+                            let ack = deserialize_file_transfer_complete(&f.payload).unwrap();
+                            assert!(ack.ok, "Receiver completion ACK should report ok=true");
+                            assert!(ack.error.is_empty());
+                            // Passing ACK into client handle_complete must be a safe no-op (no echo loop)
+                            client_ft.handle_complete(&f.payload, &c_tx);
+                            client_got_complete_ack = true;
+                        }
+                        _ => {}
                     }
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
@@ -882,8 +912,33 @@ mod tests {
         }
 
         assert!(server_done);
+        assert!(client_got_complete_ack, "Sender must receive receiver FileTransferComplete confirmation ACK");
         let received_bytes = fs::read(dst_dir.join("sample.bin")).unwrap();
         assert_eq!(received_bytes, content);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mkdir_at_empty_root_returns_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c_res, s_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (s_stream, _) = s_res.unwrap();
+        let (mut c_rx, _c_tx) = SecureConnection::from_tcp(c_res.unwrap()).unwrap();
+        let (_s_rx, s_tx) = SecureConnection::from_tcp(s_stream).unwrap();
+
+        let server_ft = FileTransferManager::new();
+        let req = nyan_wire::serialize_file_mkdir_request(42, "", "NewFolder");
+        server_ft.handle_file_mkdir_request(&req, &s_tx);
+
+        let resp_frame = tokio::time::timeout(std::time::Duration::from_secs(2), c_rx.recv_frame())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp_frame.msg_type, MsgType::FileMkdirResponse);
+        let (req_id, ok, err) = nyan_wire::deserialize_file_mkdir_response(&resp_frame.payload).unwrap();
+        assert_eq!(req_id, 42);
+        assert!(!ok);
+        assert!(!err.is_empty());
     }
 }
