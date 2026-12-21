@@ -8,9 +8,9 @@
 | --- | --- | --- |
 | `nyan-wire` | `crates/nyan-wire` | **NyanWire v2** 小端 UTF-8 二进制协议（`NYAN` 帧格式、握手/音视频/键鼠/文件传输/遥测消息编解码）、`Nyan-Desk-Service` JSON 信令协议、中继握手与局域网发现信标（`NyanDesk-LAN-v1`） |
 | `nyan-crypto` | `crates/nyan-crypto` | 基于 `ring` 的跨端一致密码原语：**ECDH-P256** 临时密钥交换、**ECDSA-P256** 主机身份签名与 **TOFU** 指纹校验、**PBKDF2-HMAC-SHA256**（10,000 轮）口令派生、**HKDF-SHA256** 会话/热升级密钥派生及 **AES-256-GCM** 全帧认证加密 |
-| `nyan-codec` | `crates/nyan-codec` | **Tile-Delta** 脏矩形 2D 合并编解码器、4:4:4 静帧补偿支持、BGRA/NV12 色彩转换、立体声 **IMA-ADPCM**，以及内置静态编译 **libopus 1.5.2**（`opus` feature，默认启用）动态码率音频编解码 |
-| `nyan-transport` | `crates/nyan-transport` | 闭环自适应码率与动态分辨率缩放控制器（`abr`）、4 级严格 QoS 调度队列（`qos`：`Critical > Audio > Video > Bulk`）、**GF(256) Cauchy RS-FEC** 与零队头阻塞 UDP 媒体数据报（`fec`）、延迟感知可靠 UDP（`reliable_udp`）、加密连接与 `"NYUP"` 中继到 P2P 热升级（`connection`）、双向 SHA-256 文件传输（`file_transfer`）、3 端口 STUN NAT 画像探测与 UPnP/NAT-PMP/PCP 主动端口映射（`nat_probe`）、多策略打洞引擎（`hole_punch`：`PortPredict`、`BirthdaySpray`、IPv6/IPv4 双栈竞速）及 `"NYTP"` TCP 同时打开穿透（`tcp_punch`） |
-| `nyan-android-ffi` | `crates/nyan-android-ffi` | 面向 Android Kotlin（`com.nyandesk.android.core.NativeCore`）的 C-ABI 与 JNI 桥接库（`cdylib` / `rlib`），暴露协议版本、会话密钥派生、身份验签、AES-256-GCM 帧加解密、遥测序列化、Tile-Delta 解码、IMA-ADPCM 解码与 4 级 QoS 队列 |
+| `nyan-codec` | `crates/nyan-codec` | **Tile-Delta** 脏矩形 2D 合并编解码器、4:4:4 静帧补偿支持、BGRA/NV12 与 BGRA/AYUV（含 DRS 缩放 `bgra_to_ayuv_scaled`）色彩转换、立体声 **IMA-ADPCM**，以及内置静态编译 **libopus 1.5.2**（`opus` feature，默认启用）动态码率音频编解码 |
+| `nyan-transport` | `crates/nyan-transport` | 闭环自适应码率与动态分辨率缩放控制器（`abr`，含静止帧防误判拥塞）、4 级严格 QoS 调度队列（`qos`：`Critical > Audio > Video > Bulk`）、**GF(256) Cauchy RS-FEC** 与零队头阻塞 UDP 媒体数据报（`fec`）、延迟感知可靠 UDP（`reliable_udp`，512 分片媒体缓冲与 `PKT_MEDIA_ACK` 带宽估计、媒体/大文件背压隔离）、加密连接与 Make-Before-Break `"NYUP"` 中继到 P2P 热升级（`connection`）、双向 SHA-256 文件传输与落盘确认 ACK（`file_transfer`）、3 端口 STUN NAT 画像探测与 UPnP/NAT-PMP/PCP 主动端口映射（`nat_probe`）、多策略打洞引擎（`hole_punch`：`PortPredict`、`BirthdaySpray`、双对称 NAT 下保留 Global IPv6 双栈竞速）及 `"NYTP"` TCP 同时打开穿透（`tcp_punch`） |
+| `nyan-android-ffi` | `crates/nyan-android-ffi` | 面向 Android Kotlin（`com.nyandesk.android.core.NativeCore`）的 C-ABI 与可选 JNI 桥接库（`cdylib` / `rlib`），提供协议版本、Tile-Delta 解码器句柄与 `NetworkFeedback` 序列化 JNI 入口及完整 C-ABI 密码/解码/QoS 接口 |
 
 ## 与生态仓库的协同方式
 
